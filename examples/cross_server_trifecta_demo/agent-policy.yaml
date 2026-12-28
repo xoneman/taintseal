@@ -1,0 +1,22 @@
+version: "1"
+defaults:
+  mode: enforce
+  allow_unpinned: true
+  unmapped_tool_action: deny
+profiles:
+  ide:claude-code:
+    description: "Combined official MCP servers (fetch + filesystem + memory)"
+    tools:
+      fetch:
+        preset: fetch
+      read_file:
+        preset: filesystem
+      write_file:
+        preset: filesystem_write
+      create_entities:
+        preset: memory
+      add_observations:
+        preset: memory
+      read_graph:
+        tags:
+          - read:internal

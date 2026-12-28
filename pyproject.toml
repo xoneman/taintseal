@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "taintseal"
+version = "0.1.0"
+description = "Deterministic Information-Flow Control (IFC) scanner, policy engine, and runtime guard for AI agents and MCP toolchains."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "TaintSeal Contributors" }]
+requires-python = ">=3.11"
+keywords = [
+    "ai-security",
+    "mcp",
+    "model-context-protocol",
+    "information-flow-control",
+    "taint-tracking",
+    "ai-agents",
+    "prompt-injection",
+    "claude-code",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.urls]
+Homepage = "https://github.com/yangsong0228/taintseal"
+Repository = "https://github.com/yangsong0228/taintseal"
+Issues = "https://github.com/yangsong0228/taintseal/issues"
+Changelog = "https://github.com/yangsong0228/taintseal/blob/main/CHANGELOG.md"
+
+[project.scripts]
+taintseal = "taintseal.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/taintseal"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "allow_default_home: opt in to allowing a test to write into the isolated default ~/.taintseal directory",
+]

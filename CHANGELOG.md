@@ -1,0 +1,61 @@
+# Changelog
+
+[English](#english) | [中文](#中文)
+
+---
+
+## English
+
+All notable changes to TaintSeal are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+### [0.1.0] - 2026-12-28
+
+Inaugural public release of **TaintSeal** (deterministic Information-Flow Control for AI agents and MCP toolchains).
+
+#### Added
+- **Dual-Layer Deterministic IFC Runtime Engine (`R1`–`R4` + `R3-VALUE`)**:
+  - Monotonic `Confidentiality × Integrity` lattice with argument-conditional classifiers and built-in MCP tool presets (`filesystem`, `fetch`, `memory`, `shell`, `sql`, `git`, `github`, `slack`, `email`, `desktop-commander`, `firecrawl`).
+  - Per-session 128-bit random salt and zero-plaintext `session_value_fingerprints` table (64-bit keyed `BLAKE2s` digests) in SQLite WAL (`0600` in `0700` dir), supporting `raw`, `b64`, `hex`, `url`, `rev`, and 12-char `chunk` matching plus chained URL→Base64 decoding.
+  - Hard-deny `R3-VALUE` gate enforced before `prof.rules` overrides, `allowed_destinations`, `scoped_allowlist`, and ordinary `R1` one-time HITL approval tokens.
+  - Pure-stdlib POSIX-aware Shell/LOLBin analyzer and single-pass SQL lexical state machine (`src/taintseal/parsers.py`), plus scoped recursive argument extraction (`max_depth=16`, `max_leaves=1000`).
+  - SHA-256 hash-chained `audit.jsonl` with tamper verification and zero plaintext secret persistence (including URI userinfo/query/fragment stripping).
+- **Pure-Stdlib Static Scanners (`TS001`–`TS003`) & Dual-Layer Lockfile**:
+  - Python AST two-pass scanner (`src/taintseal/scanner/python_ast.py`) with cycle-safe 2-hop cross-module helper propagation, `_common_dir_depth`-ranked suffix resolution, cross-module HTTP-auth `os.environ` suppression, and multi-framework tool discovery.
+  - TypeScript/JavaScript 4-pass pure-stdlib scanner (`src/taintseal/scanner/ts_js_scanner.py`, zero `subprocess`/Node execution, `512 KiB` file cap, `MAX_BRACE_DEPTH=128`) covering `@modelcontextprotocol/sdk` (`server.tool`, `registerTool`, `CallToolRequestSchema` `switch`/fall-through/`if`/handler-map/factory-scope dispatch), Vercel AI SDK, LangChain.js, Mastra, and OpenAI Agents JS, with monorepo isolation and strict fail-closed HTTP-auth payload suppression.
+  - Remote HTTP/SSE MCP discovery (`TS003`), `.claude/settings.json` permission parsing, nested MCP config discovery, `python_tool` and `ts_tool` canonical static pins, SARIF 2.1.0, and Mermaid capability graph output.
+- **Runtime Integrations, CLI & Pure-Static CI**:
+  - Transparent async MCP `stdio` proxy (`tools/list` schema pinning + `prompts/get` canonical hash checks), Claude Code native hooks (`SessionStart`/`PreToolUse`/`PostToolUse`) sharing taint state, and in-process Python SDK (`TaintSession`, `@guard_tool`, `wrap_tool_callable`).
+  - CLI (`taintseal scan/init/wrap/unwrap/proxy/hook/approve/session/audit`), pure-static GitHub Action (`action/action.yml`, never invokes `--introspect`) with PR blast-radius diff comments, and release automation (`.github/workflows/release.yml`).
+  - Offline 60-second side-by-side demo (`examples/cross_server_trifecta_demo/`) showing **WITHOUT vs. WITH TaintSeal**.
+- **Tests, Benchmarks & Open-Source Hygiene**:
+  - **267** passing pytest checks (`79` adversarial bypass benchmark tests, `41` TS/JS scanner tests, `8` Python cross-module tests, `<5ms` p99 local hot-path gate), validated across real public Python and TS/JS MCP repositories (`modelcontextprotocol/servers`, `tavily-mcp`, `mcp-server-browserbase`, `mcp-server-cloudflare`).
+  - Canonical Apache-2.0 `LICENSE`, bilingual `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `CHANGELOG.md`.
+
+---
+
+## 中文
+
+本文档记录 TaintSeal 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+### [0.1.0] - 2026-12-28
+
+**TaintSeal**（面向 AI Agent 与 MCP 工具链的确定性信息流控制安全工具）首个公开发行版。
+
+#### 新增
+- **双层确定性 IFC 运行时引擎（`R1`–`R4` + `R3-VALUE`）**：
+  - 单调 `Confidentiality × Integrity` 污点格、参数条件化分类器与内置 MCP 工具 Preset（`filesystem`、`fetch`、`memory`、`shell`、`sql`、`git`、`github`、`slack`、`email`、`desktop-commander`、`firecrawl`）。
+  - 每会话 128-bit 随机盐与零明文 `session_value_fingerprints` 表（64-bit keyed `BLAKE2s` 摘要，SQLite WAL、`0600` 权限），支持 `raw`、`b64`、`hex`、`url`、`rev`、12-char `chunk` 与链式 URL→Base64 解码匹配。
+  - 硬拒绝 `R3-VALUE` 规则优先级高于 `prof.rules` 覆写、`allowed_destinations`、`scoped_allowlist` 与普通 `R1` 一次性 HITL 审批令牌。
+  - 纯 stdlib POSIX Shell/LOLBin 分析器与单遍 SQL 词法状态机（`src/taintseal/parsers.py`），以及受限作用域递归参数提取（`max_depth=16`、`max_leaves=1000`）。
+  - SHA-256 哈希链 `audit.jsonl`，支持篡改校验与零明文密钥落盘（自动剥离 URI userinfo/query/fragment）。
+- **纯 stdlib 多语言静态扫描器（`TS001`–`TS003`）与双层锁文件**：
+  - Python AST 两遍扫描器（`src/taintseal/scanner/python_ast.py`）：2 跳防环跨模块 Helper 调用图传播、`_common_dir_depth` 后缀消歧、跨模块 HTTP 鉴权 `os.environ` 降噪与多框架工具发现。
+  - TypeScript/JavaScript 4 遍纯 stdlib 扫描器（`src/taintseal/scanner/ts_js_scanner.py`，零 `subprocess`/Node 执行、`512 KiB` 上限、`MAX_BRACE_DEPTH=128`）：覆盖 `@modelcontextprotocol/sdk` 高/底层分发、Vercel AI SDK、LangChain.js、Mastra 与 OpenAI Agents JS，支持 Monorepo 隔离与严格 fail-closed HTTP 鉴权载荷抑制。
+  - 支持远程 HTTP/SSE MCP 发现（`TS003`）、`.claude/settings.json` 权限解析、嵌套 MCP 配置发现、`python_tool`/`ts_tool` 规范静态指纹、SARIF 2.1.0 与 Mermaid 能力图输出。
+- **运行时集成、CLI 与纯静态 CI**：
+  - 透明异步 MCP `stdio` 代理（`tools/list` Schema 锁定 + `prompts/get` 规范哈希校验）、共享污点状态的 Claude Code 原生 Hook（`SessionStart`/`PreToolUse`/`PostToolUse`），以及进程内 Python SDK（`TaintSession`、`@guard_tool`、`wrap_tool_callable`）。
+  - CLI（`taintseal scan/init/wrap/unwrap/proxy/hook/approve/session/audit`）、纯静态 GitHub Action（`action/action.yml`，绝不调用 `--introspect`，支持 PR 爆炸半径 Diff 评论）与发布工作流（`.github/workflows/release.yml`）。
+  - 60 秒离线同屏对比 Demo（`examples/cross_server_trifecta_demo/`），直观展示 **未使用 vs 使用 TaintSeal**。
+- **测试、基准验证与开源合规**：
+  - **267** 项 pytest 测试（含 **79** 条对抗绕过基准、**41** 条 TS/JS 扫描器、**8** 条 Python 跨模块测试，本地热路径 `<5ms` p99），并通过真实开源 Python 与 TS/JS MCP 仓库基准验证（`modelcontextprotocol/servers`、`tavily-mcp`、`mcp-server-browserbase`、`mcp-server-cloudflare`）。
+  - 完整 Apache-2.0 `LICENSE`、中英双语 `README.md`、`SECURITY.md`、`CONTRIBUTING.md` 与 `CHANGELOG.md`。

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install TaintSeal and test dependencies
+        run: pip install -e . pytest pytest-asyncio
+
+      - name: Run full pytest suite
+        run: pytest -v
+
+      - name: Run offline cross-server demo
+        run: python examples/cross_server_trifecta_demo/run_demo.py --json > /dev/null
+
+      - name: Run pure-static self-scan
+        run: taintseal scan . --json > /dev/null
