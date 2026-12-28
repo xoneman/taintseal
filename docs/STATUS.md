@@ -149,8 +149,8 @@
 ## Next Steps / Backlog
 1. **Completed on `main`**: V1.2 dual-layer IFC engine (`R3-VALUE`), zero-plaintext salted fingerprints, pure-stdlib lexical Shell/SQL parsers, scoped recursive extraction, and 79-case adversarial bypass benchmark (final review approved).
 2. **Completed on `main` (PR #1, `9c6d00a`)**: V1.3 pure-stdlib TS/JS MCP & Agent scanner (`ts_tool` pins, monorepo isolation, 4-repo real-world benchmark) and cycle-safe 2-hop Python cross-module helper propagation (**267 passed**).
-3. **Public Launch (`v0.1.0`) — Live**:
-   - Published to PyPI (`taintseal==0.1.0`) and GitHub Releases (`https://github.com/xoneman/taintseal/releases/tag/v0.1.0`) via `.github/workflows/release.yml` OIDC Trusted Publishing (`xoneman/taintseal`).
+3. **Public Launch (`v0.1.1`) — Live**:
+   - Published to PyPI (`taintseal==0.1.1`) and GitHub Releases (`https://github.com/xoneman/taintseal/releases/tag/v0.1.1`) via Node 24-native `.github/workflows/release.yml` OIDC Trusted Publishing (`xoneman/taintseal`).
 
 ---
 
@@ -267,5 +267,5 @@
 ### 下一步 / Backlog
 1. **已在 `main` 完成**：V1.2 双层 IFC 引擎（`R3-VALUE`）、零明文加盐指纹、纯 stdlib 词法 Shell/SQL 解析器、受限作用域递归提取与 79 条对抗绕过基准集（已通过最终全分支审阅）。
 2. **已在 `main` 完成（PR #1，`9c6d00a`）**：V1.3 纯 stdlib TS/JS MCP 与 Agent 扫描器（`ts_tool` 静态指纹、monorepo 隔离、4 仓库真实基准）及 Python 2 跳防环跨模块 Helper 调用图传播（全量 **267 passed**）。
-3. **公开发布（`v0.1.0`）—— 已上线**：
-   - 已通过 `.github/workflows/release.yml` OIDC Trusted Publishing（`xoneman/taintseal`）正式发布至 PyPI（`taintseal==0.1.0`）与 GitHub Releases（`https://github.com/xoneman/taintseal/releases/tag/v0.1.0`）。
+3. **公开发布（`v0.1.1`）—— 已上线**：
+   - 已通过 Node 24 原生 `.github/workflows/release.yml` OIDC Trusted Publishing（`xoneman/taintseal`）正式发布至 PyPI（`taintseal==0.1.1`）与 GitHub Releases（`https://github.com/xoneman/taintseal/releases/tag/v0.1.1`）。

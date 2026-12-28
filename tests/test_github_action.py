@@ -78,7 +78,7 @@ def test_github_action_yml_never_invokes_introspect():
     content = action_path.read_text(encoding="utf-8")
     assert "--introspect" not in content
     assert "taintseal scan" in content
-    assert "github/codeql-action/upload-sarif@v3" in content
+    assert "github/codeql-action/upload-sarif@v4" in content
 
 
 def test_benchmark_repos_script_outputs_markdown_and_csv(tmp_path: Path):

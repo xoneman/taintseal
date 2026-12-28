@@ -8,6 +8,12 @@
 
 All notable changes to TaintSeal are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [0.1.1] - 2026-12-28
+
+#### Changed
+- Updated package repository, homepage, issues, and changelog metadata URLs plus GitHub Action examples to `https://github.com/xoneman/taintseal`.
+- Upgraded GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) and composite action (`action/action.yml`) to Node 24-native major versions (`actions/checkout@v7`, `actions/setup-python@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`, `github/codeql-action/upload-sarif@v4`), clearing all Node 20 runner deprecation warnings.
+
 ### [0.1.0] - 2026-12-28
 
 Inaugural public release of **TaintSeal** (deterministic Information-Flow Control for AI agents and MCP toolchains).
@@ -36,6 +42,12 @@ Inaugural public release of **TaintSeal** (deterministic Information-Flow Contro
 ## 中文
 
 本文档记录 TaintSeal 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+### [0.1.1] - 2026-12-28
+
+#### 变更
+- 将包元数据（Homepage / Repository / Issues / Changelog）URL 与 GitHub Action 示例统一更新至 `https://github.com/xoneman/taintseal`。
+- 将 GitHub Actions 工作流（`.github/workflows/ci.yml`、`.github/workflows/release.yml`）与复合 Action（`action/action.yml`）升级至原生支持 Node 24 的主版本（`actions/checkout@v7`、`actions/setup-python@v7`、`actions/upload-artifact@v7`、`actions/download-artifact@v8`、`softprops/action-gh-release@v3`、`github/codeql-action/upload-sarif@v4`），消除全部 Node 20 弃用提示。
 
 ### [0.1.0] - 2026-12-28
 
