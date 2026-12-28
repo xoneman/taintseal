@@ -141,6 +141,24 @@
   3. Module-level `const name = "..."` tool name and `const config = { ... }` options resolution (`servers/src/everything`: 0 → 26 tools extracted).
   4. Enclosing factory-function scope indexing for `const mgr = new Class(...)`, local `const handler`, and curried `const deleteHandler = (k) => async (...) => ...` (`servers/src/memory`: 0 → 6 tagged tools incl. `sink:persistent_memory`; `servers/src/filesystem`: 9 → 12 tagged tools incl. `delete_file`/`delete_directory` `sink:privileged_write`).
 
+## Codebase Architecture Map
+
+**Total:** **14,859 LOC** (`src/taintseal/`, `action/`, `scripts/`) · **10,078 LOC** (`tests/`, **267 passed**)
+
+| Layer | Module | LOC | Responsibility |
+| :--- | :--- | ---: | :--- |
+| Core Engine | `src/taintseal/engine.py` | 846 | Deterministic `R1`–`R4` & hard-deny `R3-VALUE` IFC engine |
+| Value Taint | `src/taintseal/value_taint.py` | 846 | Secret/confidential extraction, salted `BLAKE2s` fingerprints, multi-view decoding |
+| Anti-Bypass Parsers | `src/taintseal/parsers.py` | 1,657 | Pure-stdlib POSIX Shell/LOLBin & SQL lexical state machines (fail-closed) |
+| Classifiers | `src/taintseal/classifiers.py` | 452 | Argument-conditional rules & scoped recursive `_iter_arg_strings` |
+| State & Audit | `src/taintseal/state.py`, `audit.py` | 617 / 114 | SQLite WAL cross-process taint store (`0600`) & SHA-256 hash-chained `audit.jsonl` |
+| Models / Policy / Presets | `models.py`, `policy.py`, `presets.py` | 335 / 54 / 335 | Lattice models, YAML policy/lockfile loader, 11 built-in MCP presets |
+| Runtime Surfaces | `proxy.py`, `hooks/claude_code.py`, `sdk.py` | 410 / 153 / 211 | Async MCP `stdio` proxy, Claude Code hooks, in-process Python SDK |
+| CLI & CI | `cli.py`, `action/pr_comment.py`, `scripts/benchmark_repos.py` | 373 / 199 / 68 | CLI surface, pure-static PR blast-radius diff, repo benchmark harness |
+| Static Scanners | `scanner/ts_js_scanner.py` | 5,457 | Pure-stdlib 4-pass TS/JS MCP & Agent scanner (refactor candidate in V1.4) |
+| Static Scanners | `scanner/python_ast.py`, `mcp_config.py` | 1,600 / 606 | Two-pass Python AST 2-hop cross-module scanner & MCP/IDE config discovery |
+| Graph & Init | `scanner/graph.py`, `scanner/init_gen.py` | 263 / 221 | Capability graph, `TS001`–`TS003`, SARIF/Mermaid, starter policy & lockfile |
+
 ## Key References
 - Overview & CLI Reference: `README.md`
 - Cross-Server Lethal Trifecta Demo: `examples/cross_server_trifecta_demo/README.md`
@@ -151,6 +169,11 @@
 2. **Completed on `main` (PR #1, `9c6d00a`)**: V1.3 pure-stdlib TS/JS MCP & Agent scanner (`ts_tool` pins, monorepo isolation, 4-repo real-world benchmark) and cycle-safe 2-hop Python cross-module helper propagation (**267 passed**).
 3. **Public Launch (`v0.1.1`) — Live**:
    - Published to PyPI (`taintseal==0.1.1`) and GitHub Releases (`https://github.com/xoneman/taintseal/releases/tag/v0.1.1`) via Node 24-native `.github/workflows/release.yml` OIDC Trusted Publishing (`xoneman/taintseal`).
+4. **V1.4 Candidate Priorities**:
+   - **P0 — Remote MCP Runtime Proxy (`Streamable HTTP / SSE`)**: close the gap between static `TS003` discovery and runtime enforcement with a zero-daemon local loopback HTTP/SSE proxy sharing SQLite WAL `state.db`, `R1`–`R4`/`R3-VALUE`, schema pinning, and `audit.jsonl` (strictly within existing runtime dependencies).
+   - **P1 — Multi-Host Native Hooks**: extend thin native hook adapters beyond Claude Code (e.g., Cursor / Codex CLI) sharing the same SQLite WAL taint store and policy engine.
+   - **P2 — Scanner Maintainability & Recall**: modularize `src/taintseal/scanner/ts_js_scanner.py` (5,457 LOC) into a `scanner/ts_js/` subpackage while keeping `scan_ts_js_repo` backward-compatible, and add dynamic array-loop registration recall (`tools.forEach((t) => server.tool(...))`, e.g., `mcp-server-browserbase`).
+   - **Explicitly Out of Scope**: generic DLP/PII detection, ML/NER detectors, LLM chat/HTTP prompt gateways, response redaction/de-masking, and general IAM/PAM platforms.
 
 ---
 
@@ -259,6 +282,24 @@
   3. 支持模块级 `const name = "..."` 工具名与 `const config = { ... }` 配置对象解析（`servers/src/everything`：0 → 26 个工具）。
   4. 支持工厂函数外层作用域内的 `const mgr = new Class(...)`、局部 `const handler` 及柯里化 `const deleteHandler = (k) => async (...) => ...` 解析（`servers/src/memory`：0 → 6 个含标签工具，含 `sink:persistent_memory`；`servers/src/filesystem`：9 → 12 个含标签工具，含 `delete_file`/`delete_directory` `sink:privileged_write`）。
 
+### 代码库架构地图
+
+**总计：** **14,859 行**（`src/taintseal/`、`action/`、`scripts/`）· **10,078 行**（`tests/`，**267 passed**）
+
+| 分层 | 模块 | 行数 | 职责 |
+| :--- | :--- | ---: | :--- |
+| 核心引擎 | `src/taintseal/engine.py` | 846 | 确定性 `R1`–`R4` 与硬拒绝 `R3-VALUE` IFC 策略引擎 |
+| 值级污点 | `src/taintseal/value_taint.py` | 846 | 密钥/机密提取、加盐 `BLAKE2s` 指纹、多视图解码匹配 |
+| 防绕过解析器 | `src/taintseal/parsers.py` | 1,657 | 纯 stdlib POSIX Shell/LOLBin 与 SQL 词法状态机（Fail-Closed） |
+| 分类器 | `src/taintseal/classifiers.py` | 452 | 参数条件化规则与受限递归 `_iter_arg_strings` |
+| 状态与审计 | `src/taintseal/state.py`、`audit.py` | 617 / 114 | SQLite WAL 跨进程污点库（`0600`）与 SHA-256 哈希链 `audit.jsonl` |
+| 模型 / 策略 / Preset | `models.py`、`policy.py`、`presets.py` | 335 / 54 / 335 | 污点格模型、YAML 策略与锁文件加载、11 个内置 MCP Preset |
+| 运行时接入面 | `proxy.py`、`hooks/claude_code.py`、`sdk.py` | 410 / 153 / 211 | 异步 MCP `stdio` 代理、Claude Code Hook、进程内 Python SDK |
+| CLI 与 CI | `cli.py`、`action/pr_comment.py`、`scripts/benchmark_repos.py` | 373 / 199 / 68 | CLI 入口、纯静态 PR 爆炸半径 Diff、开源仓库基准脚本 |
+| 静态扫描器 | `scanner/ts_js_scanner.py` | 5,457 | 纯 stdlib 4 遍 TS/JS MCP 与 Agent 扫描器（V1.4 拆分候选） |
+| 静态扫描器 | `scanner/python_ast.py`、`mcp_config.py` | 1,600 / 606 | Python AST 两遍 2 跳跨模块扫描器与 MCP/IDE 配置发现 |
+| 图与初始化 | `scanner/graph.py`、`scanner/init_gen.py` | 263 / 221 | 能力图、`TS001`–`TS003`、SARIF/Mermaid、初始策略与锁文件 |
+
 ### 关键参考
 - 项目总览与 CLI 速查：`README.md`
 - 跨 Server Lethal Trifecta 实战演示：`examples/cross_server_trifecta_demo/README.md`
@@ -269,3 +310,8 @@
 2. **已在 `main` 完成（PR #1，`9c6d00a`）**：V1.3 纯 stdlib TS/JS MCP 与 Agent 扫描器（`ts_tool` 静态指纹、monorepo 隔离、4 仓库真实基准）及 Python 2 跳防环跨模块 Helper 调用图传播（全量 **267 passed**）。
 3. **公开发布（`v0.1.1`）—— 已上线**：
    - 已通过 Node 24 原生 `.github/workflows/release.yml` OIDC Trusted Publishing（`xoneman/taintseal`）正式发布至 PyPI（`taintseal==0.1.1`）与 GitHub Releases（`https://github.com/xoneman/taintseal/releases/tag/v0.1.1`）。
+4. **V1.4 候选优先级**：
+   - **P0 — 远程 MCP 运行时代理（`Streamable HTTP / SSE`）**：打通静态 `TS003` 发现到运行时阻断的闭环，新增零守护进程本地回环 HTTP/SSE 代理，复用 SQLite WAL `state.db`、`R1`–`R4`/`R3-VALUE`、Schema 锁定与 `audit.jsonl`（严格保持现有依赖边界）。
+   - **P1 — 多宿主原生 Hook**：在 Claude Code 之外扩展轻量原生 Hook 适配器（如 Cursor / Codex CLI），共享同一份 SQLite WAL 污点存储与策略引擎。
+   - **P2 — 扫描器可维护性与召回**：将 `src/taintseal/scanner/ts_js_scanner.py`（5,457 行）拆分为 `scanner/ts_js/` 子包（保持 `scan_ts_js_repo` 向后兼容），并补齐动态数组循环注册召回（`tools.forEach((t) => server.tool(...))`，如 `mcp-server-browserbase`）。
+   - **明确不做**：通用 DLP/PII 检测、ML/NER 检测器、LLM 对话/HTTP Prompt 网关、响应脱敏/占位符回填，以及通用 IAM/PAM 平台。
