@@ -173,6 +173,10 @@
    - **P0 — Remote MCP Runtime Proxy (`Streamable HTTP / SSE`)**: close the gap between static `TS003` discovery and runtime enforcement with a zero-daemon local loopback HTTP/SSE proxy sharing SQLite WAL `state.db`, `R1`–`R4`/`R3-VALUE`, schema pinning, and `audit.jsonl` (strictly within existing runtime dependencies).
    - **P1 — Multi-Host Native Hooks**: extend thin native hook adapters beyond Claude Code (e.g., Cursor / Codex CLI) sharing the same SQLite WAL taint store and policy engine.
    - **P2 — Scanner Maintainability & Recall**: modularize `src/taintseal/scanner/ts_js_scanner.py` (5,457 LOC) into a `scanner/ts_js/` subpackage while keeping `scan_ts_js_repo` backward-compatible, and add dynamic array-loop registration recall (`tools.forEach((t) => server.tool(...))`, e.g., `mcp-server-browserbase`).
+5. **Medium- & Long-Term Roadmap (`V1.5` → `V2.0` → Ecosystem)**:
+   - **V1.5 — Team Governance & Polyglot Static Depth**: reusable versioned policy packs (`extends` inheritance for financial/ops/read-only baselines), Go/Rust MCP static scanners, and deeper CI/CD integrations (`pre-commit`, GitLab CI, GitHub Code Scanning).
+   - **V2.0 — Next-Generation Deterministic IFC Core**: cross-file / cross-tool indirect file-drop taint relay (e.g., tool A reads `.env` -> writes `/tmp/notes.txt` -> tool B reads -> tool C exfiltrates), Multi-Agent / Subagent `Confidentiality × Integrity` propagation across orchestration boundaries, and expanding the public adversarial bypass benchmark from 79 to 200+ cases.
+   - **Ecosystem & Optional Open-Core Layer**: keep the Apache-2.0 core permanently zero-daemon, `<5ms` p99, and standalone; optional decoupled enterprise control plane (centralized policy distribution, tamper-evident audit archival/compliance reporting, enterprise IM HITL approval) only when validated by real user demand, keeping hot-path evaluation strictly local and deterministic.
    - **Explicitly Out of Scope**: generic DLP/PII detection, ML/NER detectors, LLM chat/HTTP prompt gateways, response redaction/de-masking, and general IAM/PAM platforms.
 
 ---
@@ -314,4 +318,8 @@
    - **P0 — 远程 MCP 运行时代理（`Streamable HTTP / SSE`）**：打通静态 `TS003` 发现到运行时阻断的闭环，新增零守护进程本地回环 HTTP/SSE 代理，复用 SQLite WAL `state.db`、`R1`–`R4`/`R3-VALUE`、Schema 锁定与 `audit.jsonl`（严格保持现有依赖边界）。
    - **P1 — 多宿主原生 Hook**：在 Claude Code 之外扩展轻量原生 Hook 适配器（如 Cursor / Codex CLI），共享同一份 SQLite WAL 污点存储与策略引擎。
    - **P2 — 扫描器可维护性与召回**：将 `src/taintseal/scanner/ts_js_scanner.py`（5,457 行）拆分为 `scanner/ts_js/` 子包（保持 `scan_ts_js_repo` 向后兼容），并补齐动态数组循环注册召回（`tools.forEach((t) => server.tool(...))`，如 `mcp-server-browserbase`）。
+5. **中长期演进路线（`V1.5` → `V2.0` → 生态分层）**：
+   - **V1.5 — 团队治理与多语言纵深**：可复用版本化策略包（`extends` 继承，覆盖金融/运维/只读等最小权限基线）、Go/Rust MCP 静态扫描器，以及更顺滑的 CI/CD 集成（`pre-commit`、GitLab CI、GitHub Code Scanning）。
+   - **V2.0 — 下一代确定性 IFC 内核**：跨文件/跨工具“落盘接力”污点追踪（如工具 A 读 `.env` → 写 `/tmp/notes.txt` → 工具 B 读 → 工具 C 外发）、Multi-Agent / Subagent 编排边界的 `Confidentiality × Integrity` 标签传递与隔离，以及将公开对抗绕过基准集从 79 条扩充至 200+ 条。
+   - **生态与可选 Open-Core 分层**：Apache-2.0 开源核心永久保持零守护进程、`<5ms` p99 与单机可用；仅在真实需求验证后构建与热路径解耦的可选企业控制面（集中策略分发、防篡改审计归档与合规报表、企业 IM HITL 审批），热路径评估始终留在本地确定性完成。
    - **明确不做**：通用 DLP/PII 检测、ML/NER 检测器、LLM 对话/HTTP Prompt 网关、响应脱敏/占位符回填，以及通用 IAM/PAM 平台。
