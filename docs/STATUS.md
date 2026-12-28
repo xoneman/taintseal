@@ -8,7 +8,7 @@
 
 **Last Updated:** 2026-12-28
 **Branch:** `main`
-**Remote:** `https://github.com/yangsong0228/taintseal` (public)
+**Remote:** `https://github.com/xoneman/taintseal` (public)
 **Test Suite:** `.venv/bin/python -m pytest -v` → **267 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`)
 
 ## Completed Milestones
@@ -150,7 +150,7 @@
 1. **Completed on `main`**: V1.2 dual-layer IFC engine (`R3-VALUE`), zero-plaintext salted fingerprints, pure-stdlib lexical Shell/SQL parsers, scoped recursive extraction, and 79-case adversarial bypass benchmark (final review approved).
 2. **Completed on `main` (PR #1, `9c6d00a`)**: V1.3 pure-stdlib TS/JS MCP & Agent scanner (`ts_tool` pins, monorepo isolation, 4-repo real-world benchmark) and cycle-safe 2-hop Python cross-module helper propagation (**267 passed**).
 3. **Public Launch (`v0.1.0`)**:
-   - Public repository `https://github.com/yangsong0228/taintseal` initialized from a clean single commit; pending PyPI Trusted Publisher binding and `v0.1.0` tag push to trigger `.github/workflows/release.yml`.
+   - Public repository `https://github.com/xoneman/taintseal` initialized from a clean single commit; pending PyPI Trusted Publisher binding and `v0.1.0` tag push to trigger `.github/workflows/release.yml`.
 
 ---
 
@@ -158,7 +158,7 @@
 
 **最后更新：** 2026-12-28  
 **分支：** `main`  
-**远端：** `https://github.com/yangsong0228/taintseal`（公开仓库）  
+**远端：** `https://github.com/xoneman/taintseal`（公开仓库）  
 **测试套件：** `.venv/bin/python -m pytest -v` → **267 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条）
 
 ### 已完成里程碑
@@ -268,4 +268,4 @@
 1. **已在 `main` 完成**：V1.2 双层 IFC 引擎（`R3-VALUE`）、零明文加盐指纹、纯 stdlib 词法 Shell/SQL 解析器、受限作用域递归提取与 79 条对抗绕过基准集（已通过最终全分支审阅）。
 2. **已在 `main` 完成（PR #1，`9c6d00a`）**：V1.3 纯 stdlib TS/JS MCP 与 Agent 扫描器（`ts_tool` 静态指纹、monorepo 隔离、4 仓库真实基准）及 Python 2 跳防环跨模块 Helper 调用图传播（全量 **267 passed**）。
 3. **公开发布（`v0.1.0`）**：
-   - 公开仓库 `https://github.com/yangsong0228/taintseal` 已通过干净初始提交发布；待在 PyPI 绑定 Trusted Publisher 并推送 `v0.1.0` 标签以自动触发 `.github/workflows/release.yml`。
+   - 公开仓库 `https://github.com/xoneman/taintseal` 已通过干净初始提交发布；待在 PyPI 绑定 Trusted Publisher 并推送 `v0.1.0` 标签以自动触发 `.github/workflows/release.yml`。

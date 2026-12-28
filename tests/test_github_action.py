@@ -164,6 +164,12 @@ def test_release_readiness_ci_license_metadata_and_no_personal_paths() -> None:
         content = path.read_text(encoding="utf-8")
         for tok in forbidden_doc_tokens:
             assert tok not in content, f"Forbidden private reference '{tok}' found in {path.relative_to(root)}"
+    old_owner_token = "yang" + "song"
+    for path in (*doc_files, root / "pyproject.toml"):
+        content_low = path.read_text(encoding="utf-8").lower()
+        assert old_owner_token not in content_low, (
+            f"Old owner reference '{old_owner_token}' found in {path.relative_to(root)}"
+        )
 
     # 6. Bare pytest invocation in CI requires repo root on pythonpath
     pythonpath = (

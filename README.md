@@ -96,7 +96,7 @@ taintseal scan . --fail-on critical --sarif taintseal.sarif
 Or drop the pure-static composite action (`action/action.yml`) into `.github/workflows/taintseal.yml` (also supports `base-path`, `comment-file`, `lockfile`, and `upload-sarif`):
 
 ```yaml
-- uses: ./action # or yangsong0228/taintseal/action@v0.1.0
+- uses: ./action # or xoneman/taintseal/action@v0.1.0
   with:
     path: .
     fail-on: critical
@@ -322,7 +322,7 @@ taintseal scan . --fail-on critical --sarif taintseal.sarif
 也可直接将纯静态复合 Action（`action/action.yml`）接入 `.github/workflows/taintseal.yml`（同时支持 `base-path`、`comment-file`、`lockfile` 与 `upload-sarif`）：
 
 ```yaml
-- uses: ./action # 或 yangsong0228/taintseal/action@v0.1.0
+- uses: ./action # 或 xoneman/taintseal/action@v0.1.0
   with:
     path: .
     fail-on: critical

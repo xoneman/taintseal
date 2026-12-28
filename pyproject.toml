@@ -41,10 +41,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/yangsong0228/taintseal"
-Repository = "https://github.com/yangsong0228/taintseal"
-Issues = "https://github.com/yangsong0228/taintseal/issues"
-Changelog = "https://github.com/yangsong0228/taintseal/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/xoneman/taintseal"
+Repository = "https://github.com/xoneman/taintseal"
+Issues = "https://github.com/xoneman/taintseal/issues"
+Changelog = "https://github.com/xoneman/taintseal/blob/main/CHANGELOG.md"
 
 [project.scripts]
 taintseal = "taintseal.cli:app"
