@@ -46,11 +46,11 @@ jobs:
       - name: Run local composite action end-to-end
         uses: ./action
         with:
-          path: .
+          path: src
           fail-on: critical
           upload-sarif: "false"
           sarif-file: /tmp/taintseal-action-smoke.sarif
-          base-path: .
+          base-path: src
           comment-file: /tmp/taintseal-pr-comment.md
 
       - name: Verify action SARIF and PR comment outputs
