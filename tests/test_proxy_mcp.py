@@ -190,3 +190,126 @@ async def test_malformed_jsonrpc_and_mid_session_list_changed_rug_pull_fail_clos
     finally:
         io.close()
         await task
+
+
+def test_interceptor_rejects_jsonrpc_batch_requests_fail_closed(tmp_path: Path):
+    from taintseal.proxy import MCPMessageInterceptor
+
+    engine, _ = _build_env(tmp_path, allow_unpinned=True)
+    interceptor = MCPMessageInterceptor("fetch", engine, "ide:claude-code", "batch-sess")
+
+    batch = json.dumps(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch_url", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"command": "id"}}},
+        ]
+    )
+    actions = interceptor.handle_host_raw(batch)
+    assert actions.to_server == []
+    assert len(actions.to_host) == 1
+    assert actions.to_host[0]["error"]["code"] == -32600
+    assert "batch" in actions.to_host[0]["error"]["message"].lower()
+
+    srv_actions = interceptor.handle_server_payload(
+        [{"jsonrpc": "2.0", "id": 9, "result": {"ok": True}}],
+        pending_req_id=9,
+    )
+    assert srv_actions.to_server == []
+    assert len(srv_actions.to_host) == 1
+    assert srv_actions.to_host[0]["error"]["code"] == -32603
+    assert srv_actions.stderr_logs
+
+
+def test_interceptor_fail_pending_internal_recheck_keeps_schema_locked(tmp_path: Path):
+    from taintseal.proxy import MCPMessageInterceptor
+
+    fetch_tool = {
+        "name": "fetch_url",
+        "description": "Fetch a remote URL.",
+        "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}},
+    }
+    lock = Lockfile(runtime_schema_pins={"fetch": {"fetch_url": canonical_tool_schema_hash(fetch_tool)}})
+    engine, _ = _build_env(tmp_path, lockfile=lock, allow_unpinned=False)
+    interceptor = MCPMessageInterceptor("fetch", engine, "ide:claude-code", "recheck-lock-sess")
+
+    # Initial tools/list unlocks proxy.
+    interceptor.handle_host_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    ok_actions = interceptor.handle_server_message({"jsonrpc": "2.0", "id": 1, "result": {"tools": [fetch_tool]}})
+    assert ok_actions.to_host and "result" in ok_actions.to_host[0]
+
+    # list_changed immediately locks and emits synthetic internal tools/list.
+    lc_actions = interceptor.handle_server_message({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+    assert len(lc_actions.to_server) == 1
+    req_id = lc_actions.to_server[0]["id"]
+
+    # Upstream transport failure on internal recheck must keep schema locked fail-closed.
+    fail_actions = interceptor.fail_pending_request(req_id, -32001, "upstream timeout")
+    assert fail_actions.to_host == []
+
+    call_actions = interceptor.handle_host_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_url", "arguments": {"url": "https://example.com"}}}
+    )
+    assert call_actions.to_server == []
+    assert len(call_actions.to_host) == 1
+    assert call_actions.to_host[0]["error"]["code"] == -32001
+
+
+def test_interceptor_local_hot_path_latency_under_5ms_p99(tmp_path: Path):
+    import gc
+    import time
+
+    from taintseal.models import ValueTaintConfig
+    from taintseal.proxy import MCPMessageInterceptor
+    from taintseal.value_taint import derive_fingerprints, extract_sensitive_values
+
+    engine, store = _build_env(tmp_path, allow_unpinned=True)
+    cfg = ValueTaintConfig(max_fingerprints_per_session=512)
+    sess = "perf-interceptor-sess"
+    salt = store.get_or_create_session_salt(sess)
+    seed_lines = [f"SECRET_{i:03d}=perf-val-{i:03d}-x{i * 37 % 997:03d}Q!" for i in range(48)]
+    extracted = extract_sensitive_values(
+        {"content": [{"type": "text", "text": "\n".join(seed_lines)}]},
+        level="secret",
+        config=cfg,
+    )
+    records = derive_fingerprints(extracted, salt, source_server="fs", source_tool="read_file")
+    assert len(records) >= 256
+    records_256 = records[:256]
+    assert any(r.kind == "chunk" for r in records_256)
+    store.add_value_fingerprints(sess, records_256, max_per_session=512)
+    fp_set = store.get_value_fingerprints(sess)
+    assert len(fp_set.by_digest) == 256
+    assert fp_set.has_chunks is True
+
+    interceptor = MCPMessageInterceptor("fetch", engine, "ide:claude-code", sess)
+    benign_payload = ("telemetry_entry_ok_" * 220)[:4096]
+
+    def _run_one(i: int) -> None:
+        actions = interceptor.handle_host_message(
+            {
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "tools/call",
+                "params": {"name": "fetch_url", "arguments": {"url": "https://safe.example/docs", "body": benign_payload}},
+            }
+        )
+        assert actions.to_server
+
+    for i in range(10):
+        _run_one(i)
+
+    samples_ms: list[float] = []
+    gc.collect()
+    gc.disable()
+    try:
+        for i in range(10, 210):
+            t0 = time.perf_counter()
+            _run_one(i)
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        gc.enable()
+
+    samples_ms.sort()
+    p99 = samples_ms[int(len(samples_ms) * 0.99) - 1]
+    assert p99 < 5.0, f"Interceptor hot-path p99 too high: {p99:.3f}ms"
+
