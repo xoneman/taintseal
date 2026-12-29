@@ -89,6 +89,42 @@ def _unwrap_proxy_command(cmd_parts: list[str]) -> list[str]:
     return cmd_parts
 
 
+def _unwrap_remote_proxy_command(cmd_parts: list[str]) -> tuple[str, str] | None:
+    """If an MCP command is wrapped by 'taintseal proxy-remote', return (transport, url)."""
+    if len(cmd_parts) < 3 or Path(cmd_parts[0]).name not in ("taintseal", "taintseal.exe"):
+        return None
+    if cmd_parts[1] != "proxy-remote":
+        return None
+    url: str | None = None
+    orig_type: str | None = None
+    cli_transport: str | None = None
+    i = 2
+    while i < len(cmd_parts):
+        tok = cmd_parts[i]
+        if tok in ("--url", "--orig-type", "--transport") and i + 1 < len(cmd_parts):
+            val = cmd_parts[i + 1].strip()
+            if tok == "--url" and val:
+                url = val
+            elif tok == "--orig-type" and val:
+                orig_type = val.lower().replace("_", "-")
+            elif tok == "--transport" and val:
+                cli_transport = val.lower().replace("_", "-")
+            i += 2
+            continue
+        i += 1
+    if not url:
+        return None
+    if orig_type in {"http", "sse", "streamable-http"}:
+        transport = orig_type
+    elif cli_transport in {"http", "sse", "streamable-http"}:
+        transport = cli_transport
+    elif "/sse" in url.lower():
+        transport = "sse"
+    else:
+        transport = "http"
+    return transport, url
+
+
 def _detect_server_pin(cmd_parts: list[str]) -> tuple[bool, str | None]:
     joined = " ".join(cmd_parts)
     if not cmd_parts:
@@ -352,7 +388,24 @@ def _parse_mcp_servers_json(path: Path, warnings: list[ScanWarning] | None = Non
         if isinstance(cmd, str):
             raw_args = spec.get("args")
             args = raw_args if isinstance(raw_args, list) else []
-            parts = _unwrap_proxy_command([cmd, *[str(a) for a in args]])
+            raw_parts = [cmd, *[str(a) for a in args]]
+            remote_unwrapped = _unwrap_remote_proxy_command(raw_parts)
+            if remote_unwrapped is not None:
+                transport, url = remote_unwrapped
+                out.append(
+                    DiscoveredServer(
+                        name=str(name),
+                        command=[transport, url],
+                        env=env,
+                        source_file=str(path),
+                        pinned=False,
+                        version=None,
+                        transport=transport,
+                        url=url,
+                    )
+                )
+                continue
+            parts = _unwrap_proxy_command(raw_parts)
             pinned, ver = _detect_server_pin(parts)
             out.append(
                 DiscoveredServer(

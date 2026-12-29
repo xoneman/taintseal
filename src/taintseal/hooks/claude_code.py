@@ -24,7 +24,7 @@ def _parse_tool_name(raw_name: str) -> tuple[str, str]:
 
 
 def _is_mcp_server_wrapped(workspace_root: Path, server_name: str) -> bool:
-    """Return True if workspace .mcp.json already wraps server_name with taintseal proxy."""
+    """Return True if workspace .mcp.json wraps server_name with taintseal proxy or valid proxy-remote."""
     mcp_path = workspace_root / ".mcp.json"
     if not mcp_path.exists():
         return False
@@ -40,7 +40,31 @@ def _is_mcp_server_wrapped(workspace_root: Path, server_name: str) -> bool:
         return False
     cmd = str(spec.get("command", ""))
     args = [str(a) for a in (spec.get("args") or [])] if isinstance(spec.get("args"), list) else []
-    return Path(cmd).name == "taintseal" and len(args) >= 1 and args[0] == "proxy" and "--" in args
+    if Path(cmd).name not in ("taintseal", "taintseal.exe") or not args:
+        return False
+    if args[0] == "proxy" and "--" in args:
+        return True
+    if args[0] == "proxy-remote":
+        url_val: str | None = None
+        policy_val: str | None = None
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok == "--url" and i + 1 < len(args):
+                url_val = args[i + 1].strip()
+                i += 2
+                continue
+            if tok == "--policy" and i + 1 < len(args):
+                policy_val = args[i + 1].strip()
+                i += 2
+                continue
+            i += 1
+        return bool(
+            url_val
+            and url_val.lower().startswith(("http://", "https://"))
+            and policy_val
+        )
+    return False
 
 
 def _pre_tool_response(permission_decision: str, reason: str) -> dict[str, Any]:

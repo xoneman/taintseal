@@ -10,6 +10,7 @@ from typing import Any
 from taintseal import __version__
 from taintseal.models import StaticPin
 from taintseal.policy import canonical_json_bytes
+from taintseal.remote_proxy import sanitize_url
 from taintseal.scanner.mcp_config import DiscoveredProfile
 
 
@@ -102,7 +103,7 @@ def analyze_profiles(profiles: list[DiscoveredProfile]) -> ScanReport:
             if not srv.pinned:
                 if srv.transport != "stdio" and srv.url:
                     msg = (
-                        f"Remote unpinned MCP server '{srv.name}' ({srv.transport}): {srv.url} "
+                        f"Remote unpinned MCP server '{srv.name}' ({srv.transport}): {sanitize_url(srv.url)} "
                         f"(remote MCP endpoints can drift without version/digest pinning)."
                     )
                 else:

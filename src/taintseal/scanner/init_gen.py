@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -91,22 +93,157 @@ def generate_starter_policy_and_lock(
     return policy, lock
 
 
-def _is_wrapped_spec(spec: dict[str, Any]) -> bool:
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_RESERVED_HEADER_NAMES = frozenset(
+    {"host", "content-length", "transfer-encoding", "connection", "te", "upgrade"}
+)
+
+
+def _is_stdio_wrapped_spec(spec: dict[str, Any]) -> bool:
     cmd = str(spec.get("command", ""))
-    args = [str(a) for a in (spec.get("args") or [])]
-    return Path(cmd).name == "taintseal" and len(args) >= 1 and args[0] == "proxy" and "--" in args
+    args = [str(a) for a in (spec.get("args") or [])] if isinstance(spec.get("args"), list) else []
+    return Path(cmd).name in ("taintseal", "taintseal.exe") and len(args) >= 1 and args[0] == "proxy" and "--" in args
 
 
-def wrap_mcp_config(config_path: Path, policy_path: Path, profile: str = "ide:claude-code") -> Path:
-    """Idempotently wrap every MCP server command in config_path with 'taintseal proxy'."""
-    backup_path = config_path.with_suffix(config_path.suffix + ".bak")
-    if not backup_path.exists():
-        shutil.copy2(config_path, backup_path)
+def _is_remote_wrapped_spec(spec: dict[str, Any]) -> bool:
+    cmd = str(spec.get("command", ""))
+    args = [str(a) for a in (spec.get("args") or [])] if isinstance(spec.get("args"), list) else []
+    return (
+        Path(cmd).name in ("taintseal", "taintseal.exe")
+        and len(args) >= 3
+        and args[0] == "proxy-remote"
+        and "--url" in args
+    )
 
+
+def _is_wrapped_spec(spec: dict[str, Any]) -> bool:
+    return _is_stdio_wrapped_spec(spec) or _is_remote_wrapped_spec(spec)
+
+
+def _make_header_env_var(server_name: str, header_name: str, existing_keys: set[str]) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9]+", "_", header_name).strip("_").upper() or "HEADER"
+    digest = hashlib.sha256(f"{server_name}\0{header_name}".encode("utf-8")).hexdigest()[:8].upper()
+    base = f"TAINTSEAL_HDR_{sanitized}_{digest}"
+    candidate = base
+    suffix = 2
+    while candidate in existing_keys:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    existing_keys.add(candidate)
+    return candidate
+
+
+def _extract_remote_url_key(spec: dict[str, Any]) -> tuple[str, str] | None:
+    if isinstance(spec.get("url"), str) and spec["url"].strip():
+        return "url", spec["url"].strip()
+    if isinstance(spec.get("serverUrl"), str) and spec["serverUrl"].strip():
+        return "serverUrl", spec["serverUrl"].strip()
+    return None
+
+
+def _parse_proxy_remote_args(args: list[str]) -> dict[str, Any] | None:
+    """Parse flags from a taintseal proxy-remote args list for lossless unwrap."""
+    if not args or args[0] != "proxy-remote":
+        return None
+    meta: dict[str, Any] = {
+        "url": None,
+        "url_key": "url",
+        "orig_type": None,
+        "orig_empty_headers": False,
+        "orig_had_env": False,
+        "header_envs": [],
+    }
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--orig-empty-headers":
+            meta["orig_empty_headers"] = True
+            i += 1
+            continue
+        if tok == "--orig-had-env":
+            meta["orig_had_env"] = True
+            i += 1
+            continue
+        if tok in ("--url", "--url-key", "--orig-type", "--header-env"):
+            if i + 1 >= len(args):
+                return None
+            val = args[i + 1]
+            if tok == "--url":
+                meta["url"] = val
+            elif tok == "--url-key":
+                if val not in ("url", "serverUrl"):
+                    return None
+                meta["url_key"] = val
+            elif tok == "--orig-type":
+                meta["orig_type"] = val
+            elif tok == "--header-env":
+                if "=" not in val:
+                    return None
+                hdr_name, env_var = val.split("=", 1)
+                meta["header_envs"].append((hdr_name, env_var))
+            i += 2
+            continue
+        if tok.startswith("--") and i + 1 < len(args) and tok not in ("--headless",):
+            i += 2
+            continue
+        i += 1
+    if not isinstance(meta["url"], str) or not meta["url"]:
+        return None
+    return meta
+
+
+def wrap_mcp_config(
+    config_path: Path,
+    policy_path: Path,
+    profile: str = "ide:claude-code",
+    *,
+    include_remote_no_auth: bool = False,
+    skipped_remote: list[str] | None = None,
+) -> Path:
+    """Idempotently wrap stdio and (optionally headerless) remote MCP server entries."""
     data = json.loads(config_path.read_text(encoding="utf-8"))
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
         return config_path
+
+    resolved_policy = str(policy_path.resolve(strict=False))
+    # Phase 1: Validate all candidate remote headers before mutating anything (atomic failure).
+    pending_remote_wraps: list[tuple[str, dict[str, Any], str, str, dict[str, str], bool]] = []
+    for name, spec in servers.items():
+        if not isinstance(spec, dict) or _is_wrapped_spec(spec):
+            continue
+        if isinstance(spec.get("command"), str):
+            continue
+        url_info = _extract_remote_url_key(spec)
+        if url_info is None:
+            continue
+        url_key, raw_url = url_info
+        if any(ch in raw_url for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Remote MCP server '{name}' URL contains forbidden control characters.")
+        raw_headers = spec.get("headers")
+        has_headers = isinstance(raw_headers, dict) and len(raw_headers) > 0
+        orig_empty_headers = isinstance(raw_headers, dict) and len(raw_headers) == 0
+        if not has_headers:
+            if not include_remote_no_auth:
+                if skipped_remote is not None:
+                    skipped_remote.append(str(name))
+                continue
+            hdrs: dict[str, str] = {}
+        else:
+            hdrs = {}
+            for hk, hv in raw_headers.items():
+                hk_s = str(hk)
+                hv_s = str(hv)
+                if not _HEADER_NAME_RE.match(hk_s):
+                    raise ValueError(f"Remote MCP server '{name}' contains an invalid HTTP header name.")
+                if hk_s.lower() in _RESERVED_HEADER_NAMES:
+                    raise ValueError(f"Remote MCP server '{name}' uses reserved HTTP header '{hk_s}'.")
+                if any(ch in hv_s for ch in ("\r", "\n", "\x00")):
+                    raise ValueError(
+                        f"Remote MCP server '{name}' header '{hk_s}' contains forbidden control characters."
+                    )
+                hdrs[hk_s] = hv_s
+        pending_remote_wraps.append((str(name), spec, url_key, raw_url, hdrs, orig_empty_headers))
 
     changed = False
     for name, spec in servers.items():
@@ -122,7 +259,7 @@ def wrap_mcp_config(config_path: Path, policy_path: Path, profile: str = "ide:cl
             "--server",
             str(name),
             "--policy",
-            str(policy_path.resolve(strict=False)),
+            resolved_policy,
             "--profile",
             profile,
             "--",
@@ -131,13 +268,59 @@ def wrap_mcp_config(config_path: Path, policy_path: Path, profile: str = "ide:cl
         ]
         changed = True
 
+    for name, spec, url_key, raw_url, hdrs, orig_empty_headers in pending_remote_wraps:
+        had_env_field = "env" in spec
+        raw_env = spec.get("env")
+        env_map: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+        )
+        existing_keys = set(env_map.keys())
+        orig_type = spec.get("type") if isinstance(spec.get("type"), str) else None
+
+        proxy_args = [
+            "proxy-remote",
+            "--server",
+            name,
+            "--url",
+            raw_url,
+            "--policy",
+            resolved_policy,
+            "--profile",
+            profile,
+        ]
+        if url_key != "url":
+            proxy_args.extend(["--url-key", url_key])
+        if orig_type is not None:
+            proxy_args.extend(["--orig-type", orig_type])
+        if orig_empty_headers:
+            proxy_args.append("--orig-empty-headers")
+        if had_env_field and len(env_map) == 0:
+            proxy_args.append("--orig-had-env")
+        for hk, hv in hdrs.items():
+            env_key = _make_header_env_var(name, hk, existing_keys)
+            env_map[env_key] = hv
+            proxy_args.extend(["--header-env", f"{hk}={env_key}"])
+
+        spec.pop("url", None)
+        spec.pop("serverUrl", None)
+        spec.pop("type", None)
+        spec.pop("headers", None)
+        spec["command"] = "taintseal"
+        spec["args"] = proxy_args
+        if env_map or had_env_field:
+            spec["env"] = env_map
+        changed = True
+
     if changed:
+        backup_path = config_path.with_suffix(config_path.suffix + ".bak")
+        if not backup_path.exists():
+            shutil.copy2(config_path, backup_path)
         config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return config_path
 
 
 def unwrap_mcp_config(config_path: Path) -> None:
-    """Remove 'taintseal proxy' wrappers and restore original MCP server commands."""
+    """Remove 'taintseal proxy' / 'taintseal proxy-remote' wrappers losslessly."""
     if not config_path.exists():
         return
     data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -147,14 +330,43 @@ def unwrap_mcp_config(config_path: Path) -> None:
 
     changed = False
     for spec in servers.values():
-        if not isinstance(spec, dict) or not _is_wrapped_spec(spec):
+        if not isinstance(spec, dict):
             continue
-        args = [str(a) for a in spec["args"]]
-        sep = args.index("--")
-        orig = args[sep + 1 :]
-        if orig:
-            spec["command"] = orig[0]
-            spec["args"] = orig[1:]
+        if _is_stdio_wrapped_spec(spec):
+            args = [str(a) for a in spec["args"]]
+            sep = args.index("--")
+            orig = args[sep + 1 :]
+            if orig:
+                spec["command"] = orig[0]
+                spec["args"] = orig[1:]
+                changed = True
+            continue
+        if _is_remote_wrapped_spec(spec):
+            args = [str(a) for a in spec["args"]]
+            meta = _parse_proxy_remote_args(args)
+            if meta is None:
+                continue
+            raw_env = spec.get("env")
+            env_map: dict[str, Any] = dict(raw_env) if isinstance(raw_env, dict) else {}
+            # Atomic check: verify every referenced header env var exists before mutating spec.
+            if any(env_var not in env_map for _, env_var in meta["header_envs"]):
+                continue
+            restored_headers: dict[str, str] = {}
+            for hdr_name, env_var in meta["header_envs"]:
+                restored_headers[hdr_name] = str(env_map.pop(env_var))
+            spec.pop("command", None)
+            spec.pop("args", None)
+            spec[meta["url_key"]] = meta["url"]
+            if meta["orig_type"] is not None:
+                spec["type"] = meta["orig_type"]
+            if restored_headers:
+                spec["headers"] = restored_headers
+            elif meta["orig_empty_headers"]:
+                spec["headers"] = {}
+            if env_map or meta["orig_had_env"]:
+                spec["env"] = env_map
+            else:
+                spec.pop("env", None)
             changed = True
 
     if changed:
