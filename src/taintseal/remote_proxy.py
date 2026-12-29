@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import http.client
+import json
+import math
 import os
 import re
+import socket
+import ssl
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from taintseal.proxy import _MAX_FRAME_BYTES
+from taintseal.engine import PolicyEngine
+from taintseal.proxy import (
+    _MAX_FRAME_BYTES,
+    InterceptorActions,
+    MCPMessageInterceptor,
+    _json_line,
+    _log_stderr,
+)
 
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -327,3 +341,653 @@ def _read_bounded(
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+_VALID_TRANSPORTS = frozenset({"auto", "streamable-http", "sse"})
+_SENTINEL_FALLBACK_SSE = object()
+_SENTINEL_STREAM_EOF = object()
+
+
+def _make_connection(
+    url: str,
+    timeout: float,
+    ssl_context: ssl.SSLContext,
+) -> tuple[http.client.HTTPConnection, str]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if not host:
+        raise RemoteTransportError("Remote MCP URL missing hostname.")
+    port = parsed.port
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    if scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host,
+            port=port if port is not None else 443,
+            timeout=timeout,
+            context=ssl_context,
+        )
+    elif scheme == "http":
+        conn = http.client.HTTPConnection(
+            host,
+            port=port if port is not None else 80,
+            timeout=timeout,
+        )
+    else:
+        raise RemoteTransportError(f"Unsupported remote MCP URL scheme '{scheme}'.")
+    return conn, target
+
+
+def _describe_redirect(base_url: str, location: str | None) -> str:
+    if not location:
+        return (
+            f"[TaintSeal] Remote MCP server returned redirect without Location header; "
+            f"refused without forwarding credentials ({sanitize_url(base_url)})."
+        )
+    try:
+        resolved = assert_same_origin(base_url, location)
+    except RemoteTransportError:
+        safe_loc = sanitize_url(urljoin(base_url, location.strip()))
+        return (
+            f"[TaintSeal] Refused cross-origin redirect from '{sanitize_url(base_url)}' "
+            f"to '{safe_loc}'; credentials were NOT forwarded."
+        )
+    return (
+        f"[TaintSeal] Refused HTTP redirect from '{sanitize_url(base_url)}' "
+        f"to '{sanitize_url(resolved)}'; redirects are disabled for safety."
+    )
+
+
+def _format_auth_error(status: int, url: str, www_auth: str | None) -> str:
+    meta = parse_www_authenticate(www_auth)
+    parts = [
+        f"[TaintSeal] Remote MCP server '{sanitize_url(url)}' returned HTTP {status}."
+    ]
+    if meta.get("realm"):
+        parts.append(f"realm={meta['realm']}.")
+    if meta.get("error"):
+        parts.append(f"error={meta['error']}.")
+    if meta.get("resource_metadata"):
+        parts.append(f"OAuth resource_metadata={meta['resource_metadata']}.")
+    parts.append(
+        "Configure static credentials via --header-env HEADER=ENV_VAR "
+        "(OAuth 2.1 PKCE support arrives in V1.4b)."
+    )
+    return " ".join(parts)
+
+
+class MCPRemoteProxy:
+    """Zero-daemon stdio <-> Remote HTTP/SSE MCP proxy sharing MCPMessageInterceptor."""
+
+    def __init__(
+        self,
+        server_name: str,
+        url: str,
+        engine: PolicyEngine,
+        profile: str,
+        session_key: str,
+        *,
+        transport: str = "auto",
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        if transport not in _VALID_TRANSPORTS:
+            raise RemoteTransportError(
+                f"Invalid transport '{transport}' (expected one of: auto, streamable-http, sse)."
+            )
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise RemoteTransportError("Timeout must be a finite positive number.")
+        validate_remote_url(url)
+
+        self.server_name = server_name
+        self.url = url
+        self.engine = engine
+        self.profile = profile
+        self.session_key = session_key
+        self.transport = transport
+        self.timeout = float(timeout)
+        self._headers = dict(headers) if headers else {}
+        self._ssl_context = ssl_context if ssl_context is not None else ssl.create_default_context()
+
+        self._interceptor = MCPMessageInterceptor(server_name, engine, profile, session_key)
+        self._write_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._stop_event = threading.Event()
+        self._init_lock = asyncio.Lock()
+
+        self._active_mode: str = "sse" if transport == "sse" else "streamable-http"
+        self._mcp_session_id: str | None = None
+        self._protocol_version: str | None = None
+        self._sse_post_url: str | None = None
+        self._sse_started = False
+        self._sse_failed_reason: str | None = None
+        self._sse_thread: threading.Thread | None = None
+        self._sse_sock: socket.socket | None = None
+        self._sse_sock_lock = threading.Lock()
+
+    def _request_headers(self, *, accept: str, content_type: str | None = None) -> dict[str, str]:
+        """Build outbound headers (single hook point for V1.4b OAuth 2.1 token injection)."""
+        hdrs: dict[str, str] = {"Accept": accept}
+        if content_type is not None:
+            hdrs["Content-Type"] = content_type
+        hdrs.update(self._headers)
+        if self._mcp_session_id:
+            hdrs["Mcp-Session-Id"] = self._mcp_session_id
+        if self._protocol_version:
+            hdrs["MCP-Protocol-Version"] = self._protocol_version
+        return hdrs
+
+    def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _write_host(self, host_stdout: Any, obj: dict[str, Any]) -> None:
+        async with self._write_lock:
+            host_stdout.write(_json_line(obj))
+            drain = getattr(host_stdout, "drain", None)
+            if drain is not None:
+                await drain()
+
+    async def _dispatch_actions(
+        self,
+        actions: InterceptorActions,
+        host_stdout: Any,
+        *,
+        concurrent_server: bool = False,
+    ) -> None:
+        for text in actions.stderr_logs:
+            _log_stderr(text)
+        for obj in actions.to_host:
+            await self._write_host(host_stdout, obj)
+        for obj in actions.to_server:
+            if concurrent_server:
+                self._spawn_bg(self._send_to_server(obj, host_stdout))
+            else:
+                await self._send_to_server(obj, host_stdout)
+
+    async def _fail_all_pending(self, host_stdout: Any, message: str) -> None:
+        ids: list[Any] = [
+            *list(self._interceptor._pending_requests.keys()),
+            *list(self._interceptor._internal_ids),
+        ]
+        for msg_id in ids:
+            await self._dispatch_actions(
+                self._interceptor.fail_pending_request(msg_id, -32001, message),
+                host_stdout,
+            )
+
+    def _record_init_metadata(self, payload: Any, resp_headers: Mapping[str, str] | None = None) -> None:
+        if resp_headers:
+            sid = resp_headers.get("Mcp-Session-Id") or resp_headers.get("mcp-session-id")
+            if sid and not any(c in sid for c in ("\r", "\n", "\x00")):
+                self._mcp_session_id = sid.strip()
+            pver = resp_headers.get("MCP-Protocol-Version") or resp_headers.get("mcp-protocol-version")
+            if pver and not any(c in pver for c in ("\r", "\n", "\x00")):
+                self._protocol_version = pver.strip()
+        if isinstance(payload, dict):
+            result = payload.get("result")
+            if isinstance(result, dict) and isinstance(result.get("protocolVersion"), str):
+                pv = result["protocolVersion"].strip()
+                if pv and not any(c in pv for c in ("\r", "\n", "\x00")):
+                    self._protocol_version = pv
+
+    async def _handle_sse_event_data(
+        self,
+        ev: SSEEvent,
+        host_stdout: Any,
+        *,
+        pending_req_id: Any = None,
+    ) -> None:
+        if ev.event != "message":
+            return
+        data = ev.data.strip()
+        if not data:
+            return
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            _log_stderr(f"Dropped malformed SSE JSON event from '{self.server_name}'.")
+            return
+        self._record_init_metadata(payload)
+        await self._dispatch_actions(
+            self._interceptor.handle_server_payload(payload, pending_req_id=pending_req_id),
+            host_stdout,
+            concurrent_server=True,
+        )
+
+    async def _start_legacy_sse(self, host_stdout: Any) -> str | None:
+        """Open Legacy HTTP+SSE GET stream and wait for same-origin event: endpoint."""
+        if self._sse_started and self._sse_post_url is not None:
+            return None
+        if self._sse_failed_reason is not None:
+            return self._sse_failed_reason
+
+        loop = asyncio.get_running_loop()
+        ready_fut: asyncio.Future[str | None] = loop.create_future()
+        event_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+        def _sse_worker() -> None:
+            conn: http.client.HTTPConnection | None = None
+            resp: http.client.HTTPResponse | None = None
+            parser = SSEParser(max_event_bytes=_MAX_FRAME_BYTES)
+            endpoint_resolved = False
+
+            def _fail_ready(reason: str) -> None:
+                if not endpoint_resolved:
+                    loop.call_soon_threadsafe(
+                        lambda: None if ready_fut.done() else ready_fut.set_result(reason)
+                    )
+
+            try:
+                conn, target = _make_connection(self.url, self.timeout, self._ssl_context)
+                hdrs = self._request_headers(accept="text/event-stream")
+                conn.request("GET", target, headers=hdrs)
+                resp = conn.getresponse()
+                status = resp.status
+                if 300 <= status < 400:
+                    loc = resp.getheader("Location")
+                    _fail_ready(_describe_redirect(self.url, loc))
+                    return
+                if status in (401, 403):
+                    _fail_ready(_format_auth_error(status, self.url, resp.getheader("WWW-Authenticate")))
+                    return
+                if status != 200:
+                    _fail_ready(
+                        f"[TaintSeal] Legacy SSE endpoint '{sanitize_url(self.url)}' returned HTTP {status}."
+                    )
+                    return
+
+                # Wait for event: endpoint with initial timeout; then switch to short poll interval.
+                while not self._stop_event.is_set():
+                    chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                    if not chunk:
+                        break
+                    for ev in parser.feed(chunk):
+                        if not endpoint_resolved and ev.event == "endpoint":
+                            try:
+                                post_url = assert_same_origin(self.url, ev.data)
+                            except RemoteTransportError as exc:
+                                _fail_ready(f"[TaintSeal] {exc}")
+                                return
+                            self._sse_post_url = post_url
+                            endpoint_resolved = True
+                            # Switch socket to blocking (no timeout) so idle SSE streams never
+                            # poison SocketIO._timeout_occurred; shutdown unblocks via sock.shutdown().
+                            raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                            active_sock = raw_sock or conn.sock
+                            if active_sock is not None:
+                                try:
+                                    active_sock.settimeout(None)
+                                except OSError:
+                                    pass
+                                with self._sse_sock_lock:
+                                    self._sse_sock = active_sock
+                            loop.call_soon_threadsafe(
+                                lambda: None if ready_fut.done() else ready_fut.set_result(None)
+                            )
+                        elif endpoint_resolved:
+                            loop.call_soon_threadsafe(event_queue.put_nowait, ev)
+                    if endpoint_resolved:
+                        break
+
+                if not endpoint_resolved:
+                    _fail_ready(
+                        f"[TaintSeal] Legacy SSE stream '{sanitize_url(self.url)}' closed before sending event: endpoint."
+                    )
+                    return
+
+                while not self._stop_event.is_set():
+                    chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                    if not chunk:
+                        break
+                    for ev in parser.feed(chunk):
+                        loop.call_soon_threadsafe(event_queue.put_nowait, ev)
+
+                if not self._stop_event.is_set():
+                    for ev in parser.flush():
+                        loop.call_soon_threadsafe(event_queue.put_nowait, ev)
+            except FrameTooLargeError:
+                msg = f"[TaintSeal] Legacy SSE frame exceeded maximum of {_MAX_FRAME_BYTES} bytes."
+                if not endpoint_resolved:
+                    _fail_ready(msg)
+                else:
+                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+            except ssl.SSLCertVerificationError:
+                msg = (
+                    f"[TaintSeal] TLS certificate verification failed for '{sanitize_url(self.url)}'."
+                )
+                if not endpoint_resolved:
+                    _fail_ready(msg)
+                else:
+                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+            except RemoteTransportError as exc:
+                msg = f"[TaintSeal] {exc}"
+                if not endpoint_resolved:
+                    _fail_ready(msg)
+                else:
+                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+            except (OSError, http.client.HTTPException, TimeoutError) as exc:
+                msg = f"[TaintSeal] Legacy SSE connection error on '{sanitize_url(self.url)}': {type(exc).__name__}."
+                if not endpoint_resolved:
+                    _fail_ready(msg)
+                else:
+                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+            finally:
+                with self._sse_sock_lock:
+                    self._sse_sock = None
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                loop.call_soon_threadsafe(event_queue.put_nowait, _SENTINEL_STREAM_EOF)
+
+        async def _consume_sse_events() -> None:
+            while True:
+                item = await event_queue.get()
+                if item is _SENTINEL_STREAM_EOF:
+                    if not self._stop_event.is_set():
+                        self._sse_failed_reason = (
+                            f"[TaintSeal] Legacy SSE stream '{sanitize_url(self.url)}' disconnected unexpectedly."
+                        )
+                        await self._fail_all_pending(host_stdout, self._sse_failed_reason)
+                    return
+                if isinstance(item, RemoteTransportError):
+                    self._sse_failed_reason = str(item)
+                    await self._fail_all_pending(host_stdout, str(item))
+                    return
+                await self._handle_sse_event_data(item, host_stdout)
+
+        self._sse_thread = threading.Thread(target=_sse_worker, daemon=True)
+        self._sse_thread.start()
+        err = await ready_fut
+        if err is not None:
+            self._sse_failed_reason = err
+            return err
+        self._sse_started = True
+        self._spawn_bg(_consume_sse_events())
+        return None
+
+    async def _post_json(
+        self,
+        target_url: str,
+        msg: dict[str, Any],
+        host_stdout: Any,
+        *,
+        allow_auto_fallback: bool = False,
+    ) -> Any:
+        """Send one JSON-RPC POST and stream JSON or SSE responses back to the event loop."""
+        req_id = msg.get("id")
+        body_bytes = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[Any] = asyncio.Queue()
+
+        def _worker() -> None:
+            conn: http.client.HTTPConnection | None = None
+            resp: http.client.HTTPResponse | None = None
+            try:
+                conn, target = _make_connection(target_url, self.timeout, self._ssl_context)
+                hdrs = self._request_headers(
+                    accept="application/json, text/event-stream",
+                    content_type="application/json",
+                )
+                conn.request("POST", target, body=body_bytes, headers=hdrs)
+                resp = conn.getresponse()
+                status = resp.status
+                resp_hdrs = {k: v for k, v in resp.getheaders()}
+
+                if 300 <= status < 400:
+                    loop.call_soon_threadsafe(
+                        q.put_nowait,
+                        ("error", _describe_redirect(target_url, resp.getheader("Location"))),
+                    )
+                    return
+
+                if status in (401, 403):
+                    loop.call_soon_threadsafe(
+                        q.put_nowait,
+                        ("error", _format_auth_error(status, target_url, resp.getheader("WWW-Authenticate"))),
+                    )
+                    return
+
+                if allow_auto_fallback and status in (405, 404, 400):
+                    loop.call_soon_threadsafe(q.put_nowait, ("fallback", None))
+                    return
+
+                if status == 404 and self._mcp_session_id:
+                    loop.call_soon_threadsafe(q.put_nowait, ("session_expired", None))
+                    return
+
+                if status in (202, 204):
+                    loop.call_soon_threadsafe(q.put_nowait, ("headers", resp_hdrs))
+                    return
+
+                if not (200 <= status < 300):
+                    loop.call_soon_threadsafe(
+                        q.put_nowait,
+                        (
+                            "error",
+                            f"[TaintSeal] Remote MCP server '{sanitize_url(target_url)}' returned HTTP {status}.",
+                        ),
+                    )
+                    return
+
+                loop.call_soon_threadsafe(q.put_nowait, ("headers", resp_hdrs))
+                ctype = (resp.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype == "text/event-stream":
+                    parser = SSEParser(max_event_bytes=_MAX_FRAME_BYTES)
+                    while not self._stop_event.is_set():
+                        chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                        if not chunk:
+                            break
+                        for ev in parser.feed(chunk):
+                            loop.call_soon_threadsafe(q.put_nowait, ("sse", ev))
+                    for ev in parser.flush():
+                        loop.call_soon_threadsafe(q.put_nowait, ("sse", ev))
+                    return
+
+                raw = _read_bounded(resp, max_bytes=_MAX_FRAME_BYTES)
+                if not raw.strip():
+                    return
+                try:
+                    payload = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    loop.call_soon_threadsafe(
+                        q.put_nowait,
+                        (
+                            "error",
+                            f"[TaintSeal] Remote MCP server '{sanitize_url(target_url)}' returned malformed JSON.",
+                        ),
+                    )
+                    return
+                loop.call_soon_threadsafe(q.put_nowait, ("json", payload))
+            except FrameTooLargeError:
+                loop.call_soon_threadsafe(
+                    q.put_nowait,
+                    (
+                        "error",
+                        f"[TaintSeal] Remote MCP response exceeded maximum allowed size of {_MAX_FRAME_BYTES} bytes.",
+                    ),
+                )
+            except ssl.SSLCertVerificationError:
+                loop.call_soon_threadsafe(
+                    q.put_nowait,
+                    (
+                        "error",
+                        f"[TaintSeal] TLS certificate verification failed for '{sanitize_url(target_url)}'.",
+                    ),
+                )
+            except RemoteTransportError as exc:
+                loop.call_soon_threadsafe(q.put_nowait, ("error", f"[TaintSeal] {exc}"))
+            except (OSError, http.client.HTTPException, TimeoutError) as exc:
+                loop.call_soon_threadsafe(
+                    q.put_nowait,
+                    (
+                        "error",
+                        f"[TaintSeal] Remote MCP request error on '{sanitize_url(target_url)}': {type(exc).__name__}.",
+                    ),
+                )
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                loop.call_soon_threadsafe(q.put_nowait, ("done", None))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        while True:
+            kind, value = await q.get()
+            if kind == "done":
+                return None
+            if kind == "fallback":
+                return _SENTINEL_FALLBACK_SSE
+            if kind == "headers":
+                self._record_init_metadata(None, value)
+                continue
+            if kind == "session_expired":
+                self._mcp_session_id = None
+                await self._dispatch_actions(
+                    self._interceptor.fail_pending_request(
+                        req_id,
+                        -32001,
+                        f"[TaintSeal] Remote MCP session expired on '{sanitize_url(target_url)}'.",
+                    ),
+                    host_stdout,
+                )
+                continue
+            if kind == "error":
+                await self._dispatch_actions(
+                    self._interceptor.fail_pending_request(req_id, -32001, str(value)),
+                    host_stdout,
+                )
+                continue
+            if kind == "sse":
+                await self._handle_sse_event_data(value, host_stdout, pending_req_id=req_id)
+                continue
+            if kind == "json":
+                self._record_init_metadata(value)
+                await self._dispatch_actions(
+                    self._interceptor.handle_server_payload(value, pending_req_id=req_id),
+                    host_stdout,
+                    concurrent_server=True,
+                )
+
+    async def _send_to_server(self, msg: dict[str, Any], host_stdout: Any) -> None:
+        req_id = msg.get("id")
+        is_init = msg.get("method") == "initialize"
+
+        if self._active_mode == "sse":
+            err = await self._start_legacy_sse(host_stdout)
+            if err is not None:
+                await self._dispatch_actions(
+                    self._interceptor.fail_pending_request(req_id, -32001, err),
+                    host_stdout,
+                )
+                return
+            assert self._sse_post_url is not None
+            await self._post_json(self._sse_post_url, msg, host_stdout, allow_auto_fallback=False)
+            return
+
+        if is_init:
+            async with self._init_lock:
+                allow_fb = self.transport == "auto" and not self._mcp_session_id
+                res = await self._post_json(self.url, msg, host_stdout, allow_auto_fallback=allow_fb)
+                if res is _SENTINEL_FALLBACK_SSE:
+                    self._active_mode = "sse"
+                    err = await self._start_legacy_sse(host_stdout)
+                    if err is not None:
+                        await self._dispatch_actions(
+                            self._interceptor.fail_pending_request(req_id, -32001, err),
+                            host_stdout,
+                        )
+                        return
+                    assert self._sse_post_url is not None
+                    await self._post_json(self._sse_post_url, msg, host_stdout, allow_auto_fallback=False)
+            return
+
+        await self._post_json(self.url, msg, host_stdout, allow_auto_fallback=False)
+
+    def _send_session_delete_sync(self) -> None:
+        sid = self._mcp_session_id
+        if not sid or self._active_mode != "streamable-http":
+            return
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn, target = _make_connection(self.url, min(self.timeout, 2.0), self._ssl_context)
+            hdrs = self._request_headers(accept="*/*")
+            conn.request("DELETE", target, headers=hdrs)
+            resp = conn.getresponse()
+            resp.read(1024)
+            resp.close()
+        except Exception:
+            # Shutdown session cleanup is strictly best-effort.
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    async def run(self, host_stdin: asyncio.StreamReader, host_stdout: Any) -> int:
+        try:
+            while True:
+                raw = await host_stdin.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace")
+                actions = self._interceptor.handle_host_raw(line)
+                for text in actions.stderr_logs:
+                    _log_stderr(text)
+                for obj in actions.to_host:
+                    await self._write_host(host_stdout, obj)
+                for obj in actions.to_server:
+                    # Handle initialize directly so subsequent requests see session id / auto-fallback mode.
+                    if obj.get("method") == "initialize":
+                        await self._send_to_server(obj, host_stdout)
+                    else:
+                        self._spawn_bg(self._send_to_server(obj, host_stdout))
+
+            # Drain in-flight HTTP/SSE requests briefly on normal host EOF.
+            pending = [t for t in list(self._bg_tasks) if not t.done()]
+            if pending and self._active_mode != "sse":
+                await asyncio.wait(pending, timeout=min(self.timeout, 5.0))
+            elif pending and self._active_mode == "sse":
+                # Give short-lived POSTs a moment, then stop the background SSE reader.
+                await asyncio.sleep(0.05)
+        finally:
+            self._stop_event.set()
+            with self._sse_sock_lock:
+                sse_sock = self._sse_sock
+            if sse_sock is not None:
+                try:
+                    sse_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            for t in list(self._bg_tasks):
+                if not t.done():
+                    t.cancel()
+            if self._bg_tasks:
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            if self._sse_thread is not None and self._sse_thread.is_alive():
+                self._sse_thread.join(timeout=1.5)
+            await asyncio.to_thread(self._send_session_delete_sync)
+        return 0
+
