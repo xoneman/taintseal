@@ -352,3 +352,106 @@ def test_ts_js_scanner_has_no_subprocess_or_new_deps() -> None:
     dep_names = {re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower() for dep in raw_deps}
     assert dep_names == {"pydantic", "pyyaml", "typer", "rich"}
 
+
+def test_runtime_imports_match_declared_pyproject_dependencies() -> None:
+    import ast
+    import re
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    raw_deps = pyproject["project"]["dependencies"]
+    declared = {re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower() for dep in raw_deps}
+    assert declared == {"pydantic", "pyyaml", "typer", "rich"}
+
+    import_to_pkg = {"yaml": "pyyaml"}
+    stdlib = sys.stdlib_module_names
+    undeclared: list[str] = []
+
+    for path in sorted((root / "src" / "taintseal").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top in stdlib or top == "taintseal":
+                        continue
+                    pkg = import_to_pkg.get(top, top).lower()
+                    if pkg not in declared:
+                        undeclared.append(f"{path.relative_to(root)}:{node.lineno}:{top}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".", 1)[0]
+                if top in stdlib or top == "taintseal":
+                    continue
+                pkg = import_to_pkg.get(top, top).lower()
+                if pkg not in declared:
+                    undeclared.append(f"{path.relative_to(root)}:{node.lineno}:{top}")
+
+    assert undeclared == [], f"Undeclared runtime imports found: {undeclared}"
+
+
+def test_cli_version_module_entrypoint_and_pep561_marker() -> None:
+    from taintseal import __version__
+
+    root = Path(__file__).resolve().parent.parent
+    assert (root / "src" / "taintseal" / "py.typed").exists(), "Missing PEP 561 py.typed marker"
+    assert (root / "src" / "taintseal" / "__main__.py").exists(), "Missing __main__.py for python -m taintseal"
+
+    res_ver = subprocess.run(
+        [sys.executable, "-m", "taintseal", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ver.returncode == 0, res_ver.stderr
+    assert res_ver.stdout.strip() == f"taintseal {__version__}"
+
+    res_help = subprocess.run(
+        [sys.executable, "-m", "taintseal", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_help.returncode == 0, res_help.stderr
+    assert "taintseal" in res_help.stdout.lower()
+
+
+def test_docs_presets_token_prefix_and_status_shas_single_source_of_truth() -> None:
+    import re
+
+    from taintseal.presets import get_builtin_presets
+
+    root = Path(__file__).resolve().parent.parent
+    preset_names = set(get_builtin_presets().keys())
+
+    readme_text = (root / "README.md").read_text(encoding="utf-8")
+    changelog_text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    for name in sorted(preset_names):
+        assert f"`{name}`" in readme_text, f"Preset '{name}' missing from README.md"
+        assert f"`{name}`" in changelog_text, f"Preset '{name}' missing from CHANGELOG.md"
+
+    assert "once published" not in readme_text.lower(), "Stale 'once published' phrase in README.md"
+    assert "公开发布后" not in readme_text, "Stale '公开发布后' phrase in README.md"
+
+    legacy_tok_prefix = "t" + "g_"
+    for path in (root / "src" / "taintseal").rglob("*.py"):
+        assert legacy_tok_prefix not in path.read_text(encoding="utf-8"), (
+            f"Legacy token prefix '{legacy_tok_prefix}' found in {path.relative_to(root)}"
+        )
+
+    if (root / ".git").exists():
+        status_text = (root / "docs" / "STATUS.md").read_text(encoding="utf-8")
+        shas = sorted(set(re.findall(r"`([0-9a-f]{7})`", status_text)))
+        dangling = []
+        for sha in shas:
+            proc = subprocess.run(
+                ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                cwd=root,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                dangling.append(sha)
+        assert dangling == [], f"Dangling commit SHAs in docs/STATUS.md: {dangling}"
+

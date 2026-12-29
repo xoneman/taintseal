@@ -14,6 +14,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from taintseal import __version__
 from taintseal.audit import AuditLogger, compute_args_digest, verify_audit_log
 from taintseal.engine import PolicyEngine
 from taintseal.hooks.claude_code import run_claude_code_hook_stdio
@@ -48,6 +49,26 @@ app.add_typer(audit_app, name="audit")
 
 console = Console()
 _SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"taintseal {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show TaintSeal version and exit.",
+    ),
+) -> None:
+    """Deterministic Information-Flow Control for AI agents and MCP."""
 
 
 def _default_db() -> Path:
@@ -190,6 +211,9 @@ def cmd_unwrap(
     claude_code: Optional[Path] = typer.Option(None, "--claude-code", help="Path to .claude/settings.json."),
 ) -> None:
     """Remove TaintSeal wrappers from MCP configs and Claude Code hooks."""
+    if mcp is None and claude_code is None:
+        typer.echo("Error: specify at least one of --mcp or --claude-code.", err=True)
+        raise typer.Exit(code=1)
     if mcp is not None and mcp.exists():
         unwrap_mcp_config(mcp)
         console.print(f"Unwrapped MCP servers in {mcp}.")
@@ -268,14 +292,17 @@ def cmd_hook_claude_code(
 
 @app.command("approve")
 def cmd_approve(
-    token_id: str = typer.Argument(..., help="Approval token ID (e.g. tg_a1b2c3d4)."),
+    token_id: str = typer.Argument(..., help="Approval token ID (e.g. ts_a1b2c3d4)."),
     reset_taint: bool = typer.Option(False, "--reset-taint", help="Also reset session taint to TRUSTED / PUBLIC."),
     db: Optional[Path] = typer.Option(None, "--db", help="Custom SQLite state DB path."),
     log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
     policy: Optional[Path] = typer.Option(None, "--policy", help="Optional policy path to check allow_reset_taint."),
 ) -> None:
     """Approve a pending one-time HITL tool call token."""
-    if reset_taint and policy is not None and policy.exists():
+    if policy is not None and not policy.exists():
+        console.print(f"[red]Approval failed:[/red] policy file not found: {policy}")
+        raise typer.Exit(code=1)
+    if reset_taint and policy is not None:
         cfg = load_policy(policy)
         if not cfg.defaults.declassification.allow_reset_taint:
             console.print("[red]Approval failed:[/red] allow_reset_taint is disabled by policy.")

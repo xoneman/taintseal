@@ -244,3 +244,65 @@ def test_cli_session_reset_updates_state_and_writes_audit(tmp_path: Path):
     assert s_two.confidentiality == Confidentiality.PUBLIC
     res_verify_all = runner.invoke(app, ["audit", "verify", "--log", str(log_path)])
     assert res_verify_all.exit_code == 0, res_verify_all.output
+
+
+def test_cli_version_flag():
+    from taintseal import __version__
+
+    for flag in ("--version", "-V"):
+        res = runner.invoke(app, [flag])
+        assert res.exit_code == 0, res.output
+        assert res.output.strip() == f"taintseal {__version__}"
+
+
+def test_cli_unwrap_requires_target_and_approve_rejects_missing_policy(tmp_path: Path):
+    res_unwrap = runner.invoke(app, ["unwrap"])
+    assert res_unwrap.exit_code == 1
+    assert "--mcp" in res_unwrap.output and "--claude-code" in res_unwrap.output
+
+    db_path = tmp_path / "state.db"
+    log_path = tmp_path / "audit.jsonl"
+    missing_policy = tmp_path / "missing.yaml"
+    store = SessionStateStore(db_path)
+    prov = ProvenanceRecord(
+        timestamp=time.time(),
+        profile="ide:claude-code",
+        server_or_host="fetch",
+        tool="fetch_url",
+        args_digest="xyz",
+    )
+    store.update_taint("s-miss-pol", integrity=Integrity.UNTRUSTED, provenance=prov)
+    token = store.create_approval_token(
+        "s-miss-pol",
+        "ide:claude-code",
+        "shell",
+        "Bash",
+        compute_args_digest({"cmd": "ls"}),
+    )
+
+    res_missing = runner.invoke(
+        app,
+        [
+            "approve",
+            token,
+            "--reset-taint",
+            "--policy",
+            str(missing_policy),
+            "--db",
+            str(db_path),
+            "--log",
+            str(log_path),
+        ],
+    )
+    assert res_missing.exit_code == 1, res_missing.output
+    assert "policy file not found" in res_missing.output
+    assert store.get_state("s-miss-pol").integrity == Integrity.UNTRUSTED
+    assert not log_path.exists()
+
+    # Token must remain unapproved/unconsumed so a valid subsequent approval succeeds.
+    res_ok = runner.invoke(
+        app,
+        ["approve", token, "--db", str(db_path), "--log", str(log_path)],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert log_path.exists()

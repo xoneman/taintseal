@@ -35,3 +35,24 @@ jobs:
 
       - name: Run pure-static self-scan
         run: taintseal scan . --json > /dev/null
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run local composite action end-to-end
+        uses: ./action
+        with:
+          path: .
+          fail-on: critical
+          upload-sarif: "false"
+          sarif-file: /tmp/taintseal-action-smoke.sarif
+          base-path: .
+          comment-file: /tmp/taintseal-pr-comment.md
+
+      - name: Verify action SARIF and PR comment outputs
+        run: |
+          python -c 'import json, pathlib; s = json.loads(pathlib.Path("/tmp/taintseal-action-smoke.sarif").read_text(encoding="utf-8")); assert s["version"] == "2.1.0"; c = pathlib.Path("/tmp/taintseal-pr-comment.md").read_text(encoding="utf-8").strip(); assert c'

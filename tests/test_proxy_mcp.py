@@ -110,7 +110,7 @@ async def test_cross_server_mcp_stdio_lethal_trifecta_blocked(tmp_path: Path):
         assert "error" in r_block
         msg = r_block["error"]["message"]
         assert "[TaintSeal APPROVAL REQUIRED]" in msg
-        match = re.search(r"taintseal approve (tg_[0-9a-f]+)", msg)
+        match = re.search(r"taintseal approve (ts_[0-9a-f]+)", msg)
         assert match is not None
         token_id = match.group(1)
 

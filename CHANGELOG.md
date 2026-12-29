@@ -8,6 +8,22 @@
 
 All notable changes to TaintSeal are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [0.1.2] - 2026-12-29
+
+#### Added
+- `taintseal --version` / `-V` CLI flag, `python -m taintseal` entrypoint (`src/taintseal/__main__.py`), and PEP 561 `src/taintseal/py.typed` marker.
+- Permanent automated guardrails in `tests/test_github_action.py` (AST check ensuring runtime imports match `pyproject.toml`, CLI/`__main__`/`py.typed` contract, preset/placeholder/token-prefix single-source-of-truth, and valid `docs/STATUS.md` commit SHAs) plus a live `action-smoke` job in `.github/workflows/ci.yml` executing `uses: ./action` end-to-end.
+
+#### Changed
+- Renamed newly minted HITL approval token prefix from `tg_` to `ts_` (`src/taintseal/state.py`, `src/taintseal/cli.py`); legacy `tg_*` tokens in migrated databases remain supported.
+- Streamlined `AGENTS.md` into a lean engineering constitution emphasizing automated test guardrails over prose checklists.
+- Enabled GitHub Private Vulnerability Reporting and Dependabot alerts/security fixes to match `SECURITY.md`.
+
+#### Fixed
+- Replaced undeclared `typing_extensions.Annotated` import in `src/taintseal/models.py` with stdlib `typing.Annotated` (Python `>=3.11`).
+- Made `taintseal unwrap` fail with exit code `1` when neither `--mcp` nor `--claude-code` is provided, and made `taintseal approve --policy <missing>` fail closed with exit code `1` without mutating state, consuming tokens, or writing `audit.jsonl`.
+- Corrected the built-in preset list in `CHANGELOG.md` (`0.1.0`) to match `get_builtin_presets()`, removed pre-launch wording from `README.md`, replaced dangling pre-launch private commit SHAs in `docs/STATUS.md`, and isolated cyclic GC inside `test_hot_path_latency_with_256_fingerprints` (keeping the strict `<5ms` local p99 gate).
+
 ### [0.1.1] - 2026-12-28
 
 #### Changed
@@ -20,7 +36,7 @@ Inaugural public release of **TaintSeal** (deterministic Information-Flow Contro
 
 #### Added
 - **Dual-Layer Deterministic IFC Runtime Engine (`R1`–`R4` + `R3-VALUE`)**:
-  - Monotonic `Confidentiality × Integrity` lattice with argument-conditional classifiers and built-in MCP tool presets (`filesystem`, `fetch`, `memory`, `shell`, `sql`, `git`, `github`, `slack`, `email`, `desktop-commander`, `firecrawl`).
+  - Monotonic `Confidentiality × Integrity` lattice with argument-conditional classifiers and built-in MCP tool presets (`filesystem`, `filesystem_write`, `bash`, `git`, `sql`, `fetch`, `web_search`, `github`, `slack`, `gmail`, `memory`).
   - Per-session 128-bit random salt and zero-plaintext `session_value_fingerprints` table (64-bit keyed `BLAKE2s` digests) in SQLite WAL (`0600` in `0700` dir), supporting `raw`, `b64`, `hex`, `url`, `rev`, and 12-char `chunk` matching plus chained URL→Base64 decoding.
   - Hard-deny `R3-VALUE` gate enforced before `prof.rules` overrides, `allowed_destinations`, `scoped_allowlist`, and ordinary `R1` one-time HITL approval tokens.
   - Pure-stdlib POSIX-aware Shell/LOLBin analyzer and single-pass SQL lexical state machine (`src/taintseal/parsers.py`), plus scoped recursive argument extraction (`max_depth=16`, `max_leaves=1000`).
@@ -43,6 +59,22 @@ Inaugural public release of **TaintSeal** (deterministic Information-Flow Contro
 
 本文档记录 TaintSeal 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+### [0.1.2] - 2026-12-29
+
+#### 新增
+- 新增 `taintseal --version` / `-V` 参数、`python -m taintseal` 入口（`src/taintseal/__main__.py`）以及 PEP 561 类型标记 `src/taintseal/py.typed`。
+- 在 `tests/test_github_action.py` 固化永久自动化门禁（AST 校验运行时 import 与 `pyproject.toml` 声明严格一致、CLI/`__main__`/`py.typed` 契约、Preset/占位语/令牌前缀单一事实源、`docs/STATUS.md` 引用提交有效），并在 `.github/workflows/ci.yml` 新增端到端运行 `uses: ./action` 的 `action-smoke` 任务。
+
+#### 变更
+- 将新生成的 HITL 审批令牌前缀由 `tg_` 统一改为 `ts_`（`src/taintseal/state.py`、`src/taintseal/cli.py`）；迁移库中已有的历史 `tg_*` 令牌仍保持兼容。
+- 将 `AGENTS.md` 精简为一屏工程宪法，确立“自动化门禁优先于文档规则”的治理原则。
+- 开启 GitHub Private Vulnerability Reporting 与 Dependabot 安全告警/自动修复，与 `SECURITY.md` 承诺对齐。
+
+#### 修复
+- 将 `src/taintseal/models.py` 中未显式声明的 `typing_extensions.Annotated` 替换为 Python 3.11+ 标准库 `typing.Annotated`。
+- 修复 `taintseal unwrap` 无参数静默成功的问题（改为退出码 `1` 并报错），修复 `taintseal approve --policy <缺失文件>` 未 Fail-Closed 的问题（退出码 `1`，不改状态、不消耗令牌、不写 `audit.jsonl`）。
+- 修正 `CHANGELOG.md`（`0.1.0`）的内置 Preset 列表与 `get_builtin_presets()` 一致，移除 `README.md` 发版前占位语，清理 `docs/STATUS.md` 中悬空的发版前私有仓 commit SHA，并在 `test_hot_path_latency_with_256_fingerprints` 计时段隔离循环 GC（保持 `<5ms` 本地 p99 严苛门禁）。
+
 ### [0.1.1] - 2026-12-28
 
 #### 变更
@@ -55,7 +87,7 @@ Inaugural public release of **TaintSeal** (deterministic Information-Flow Contro
 
 #### 新增
 - **双层确定性 IFC 运行时引擎（`R1`–`R4` + `R3-VALUE`）**：
-  - 单调 `Confidentiality × Integrity` 污点格、参数条件化分类器与内置 MCP 工具 Preset（`filesystem`、`fetch`、`memory`、`shell`、`sql`、`git`、`github`、`slack`、`email`、`desktop-commander`、`firecrawl`）。
+  - 单调 `Confidentiality × Integrity` 污点格、参数条件化分类器与内置 MCP 工具 Preset（`filesystem`、`filesystem_write`、`bash`、`git`、`sql`、`fetch`、`web_search`、`github`、`slack`、`gmail`、`memory`）。
   - 每会话 128-bit 随机盐与零明文 `session_value_fingerprints` 表（64-bit keyed `BLAKE2s` 摘要，SQLite WAL、`0600` 权限），支持 `raw`、`b64`、`hex`、`url`、`rev`、12-char `chunk` 与链式 URL→Base64 解码匹配。
   - 硬拒绝 `R3-VALUE` 规则优先级高于 `prof.rules` 覆写、`allowed_destinations`、`scoped_allowlist` 与普通 `R1` 一次性 HITL 审批令牌。
   - 纯 stdlib POSIX Shell/LOLBin 分析器与单遍 SQL 词法状态机（`src/taintseal/parsers.py`），以及受限作用域递归参数提取（`max_depth=16`、`max_leaves=1000`）。

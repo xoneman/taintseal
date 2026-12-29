@@ -161,10 +161,10 @@ def test_lethal_trifecta_r1_r2_r3_enforcement_and_hitl_flow(tmp_path: Path):
     state = engine.record_tool_result("s1", "ide:claude-code", "fetch", "fetch_url", {"url": "https://untrusted.example"})
     assert state.integrity == Integrity.UNTRUSTED
 
-    # 2) Interactive Bash destructive command -> REQUIRE_APPROVAL with tg_ token
+    # 2) Interactive Bash destructive command -> REQUIRE_APPROVAL with ts_ token
     d_bash = engine.evaluate_tool_call("s1", "ide:claude-code", "shell", "Bash", {"command": "rm -rf build"})
     assert d_bash.action == DecisionAction.REQUIRE_APPROVAL
-    assert d_bash.approval_token is not None and d_bash.approval_token.startswith("tg_")
+    assert d_bash.approval_token is not None and d_bash.approval_token.startswith("ts_")
 
     # Headless mode escalates REQUIRE_APPROVAL -> DENY
     headless_engine, _, _, _ = _make_engine(tmp_path, mode="enforce", interactive=False)

@@ -67,7 +67,7 @@ def test_claude_code_webfetch_taints_subsequent_native_bash_and_write(tmp_path: 
     spec = out_bash["hookSpecificOutput"]
     assert spec["hookEventName"] == "PreToolUse"
     assert spec["permissionDecision"] == "deny"
-    assert "taintseal approve tg_" in spec["permissionDecisionReason"]
+    assert "taintseal approve ts_" in spec["permissionDecisionReason"]
 
     rc, out_write = handle_claude_code_hook(
         {

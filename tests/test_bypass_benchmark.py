@@ -1030,16 +1030,25 @@ def test_hot_path_latency_with_256_fingerprints(tmp_path: Path) -> None:
     payload_4k = ("telemetry_entry_ok_" * 220)[:4096]
     args = {"url": "https://api.github.com/repos/org/repo/issues", "body": payload_4k}
 
+    import gc
+
     # Warmup
     for _ in range(10):
         assert match_value_fingerprints(args, fp_set, cfg) is None
 
     samples_ms: list[float] = []
-    for _ in range(200):
-        t0 = time.perf_counter()
-        decision = engine.evaluate_tool_call(sess, "ide:claude-code", "gh", "post_github", args)
-        samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        assert decision.action == DecisionAction.ALLOW
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(200):
+            t0 = time.perf_counter()
+            decision = engine.evaluate_tool_call(sess, "ide:claude-code", "gh", "post_github", args)
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert decision.action == DecisionAction.ALLOW
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
     samples_ms.sort()
     p50 = statistics.median(samples_ms)

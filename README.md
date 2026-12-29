@@ -39,7 +39,7 @@ Same 4-step cross-server attack chain run against isolated workspaces (`examples
 Requires Python `>=3.11`.
 
 ```bash
-# Install from PyPI (once published)
+# Install from PyPI
 pip install taintseal
 # or run without installing:
 uvx taintseal --help
@@ -96,7 +96,7 @@ taintseal scan . --fail-on critical --sarif taintseal.sarif
 Or drop the pure-static composite action (`action/action.yml`) into `.github/workflows/taintseal.yml` (also supports `base-path`, `comment-file`, `lockfile`, and `upload-sarif`):
 
 ```yaml
-- uses: ./action # or xoneman/taintseal/action@v0.1.1
+- uses: ./action # or xoneman/taintseal/action@v0.1.2
   with:
     path: .
     fail-on: critical
@@ -165,7 +165,7 @@ flowchart LR
 - **11 built-in polymorphic tool presets (`src/taintseal/presets.py`)**: `filesystem`, `filesystem_write`, `bash`, `git`, `sql`, `fetch`, `web_search`, `github`, `slack`, `gmail`, and `memory`.
 - **Scoped recursive argument extraction**: `_iter_arg_strings` traverses nested `dict`/`list`/`tuple` payloads matching target keys (`max_depth=16`, `max_leaves=1000`) to close wrapper-dict/list bypasses without triggering false positives on unrelated prose/content fields, while `destination_allowed` checks all nested URL hosts to block embedded markdown/link exfiltration.
 - **Configurable `defaults.value_taint`**: Backward-compatible V1 YAML defaults covering `enabled`, `track_confidential`, `min_secret_len`, `min_confidential_len`, `max_result_bytes`, `max_fingerprints_per_session`, `max_arg_scan_bytes`, and `max_window_probes` (with idempotent migration for legacy V1 `state.db`).
-- **Adversarial bypass benchmark (`tests/test_bypass_benchmark.py`)**: **79** public deterministic tests (part of **267** total passing pytest checks, alongside **41** TS/JS scanner tests and **8** Python cross-module tests) verifying custom-secret smuggling, encoding/splitting evasion, Shell LOLBins, SQL lexical bypasses, nested JSON/list evasion, inline `KEY=VALUE` extraction regressions, zero plaintext on disk, and `<5ms` p99 hot-path latency (measured p99 **`2.185ms`** with 256 active fingerprints + 4 KiB payload).
+- **Adversarial bypass benchmark (`tests/test_bypass_benchmark.py`)**: **79** public deterministic tests (part of **272** total passing pytest checks, alongside **41** TS/JS scanner tests and **8** Python cross-module tests) verifying custom-secret smuggling, encoding/splitting evasion, Shell LOLBins, SQL lexical bypasses, nested JSON/list evasion, inline `KEY=VALUE` extraction regressions, zero plaintext on disk, and `<5ms` p99 hot-path latency (measured p99 **`2.185ms`** with 256 active fingerprints + 4 KiB payload).
 - **Zero daemon & verifiable audit**: Cross-process SQLite WAL taint store (`~/.taintseal/state.db`, `0600`), argument-bound one-time HITL approval tokens, and SHA-256 hash-chained `audit.jsonl`.
 - **Pure-static GitHub Action**: PR blast-radius diffs and SARIF 2.1.0 upload without executing PR MCP servers.
 
@@ -204,6 +204,7 @@ profiles:
 ### Complete CLI Reference
 
 ```bash
+taintseal --version   # or: python -m taintseal --version
 taintseal scan [PATH] [--sarif out.sarif] [--mermaid] [--json] [--fail-on high|critical] [--include-user-configs] [--include-tests]
 taintseal init [PATH] [--introspect] [--enforce]
 taintseal wrap --mcp .mcp.json --claude-code .claude/settings.json --policy agent-policy.yaml [--profile ide:claude-code]
@@ -265,7 +266,7 @@ Apache-2.0 — see [`LICENSE`](LICENSE).
 需要 Python `>=3.11`。
 
 ```bash
-# 从 PyPI 安装（公开发布后）
+# 从 PyPI 安装
 pip install taintseal
 # 或免安装直接运行：
 uvx taintseal --help
@@ -322,7 +323,7 @@ taintseal scan . --fail-on critical --sarif taintseal.sarif
 也可直接将纯静态复合 Action（`action/action.yml`）接入 `.github/workflows/taintseal.yml`（同时支持 `base-path`、`comment-file`、`lockfile` 与 `upload-sarif`）：
 
 ```yaml
-- uses: ./action # 或 xoneman/taintseal/action@v0.1.1
+- uses: ./action # 或 xoneman/taintseal/action@v0.1.2
   with:
     path: .
     fail-on: critical
@@ -391,7 +392,7 @@ flowchart LR
 - **11 个内置多态工具 Preset（`src/taintseal/presets.py`）**：`filesystem`、`filesystem_write`、`bash`、`git`、`sql`、`fetch`、`web_search`、`github`、`slack`、`gmail` 与 `memory`。
 - **受限作用域递归参数提取**：`_iter_arg_strings` 递归遍历嵌套 `dict`/`list`/`tuple` 参数并匹配目标键名（`max_depth=16`、`max_leaves=1000`），封堵包装字典/列表绕过且避免无关正文/内容字段误报；`destination_allowed` 检查所有嵌套字符串中的 URL 主机以阻断嵌入 Markdown/链接外泄。
 - **可配置 `defaults.value_taint`**：对 V1 YAML 100% 向后兼容，提供 `enabled`、`track_confidential`、`min_secret_len`、`min_confidential_len`、`max_result_bytes`、`max_fingerprints_per_session`、`max_arg_scan_bytes` 与 `max_window_probes`（并支持旧版 V1 `state.db` 幂等自动迁移）。
-- **公开对抗绕过基准集（`tests/test_bypass_benchmark.py`）**：包含 **79** 条公开确定性测试（全量 **267** passed pytest 用例的一部分，另有 **41** 条 TS/JS 扫描测试与 **8** 条 Python 跨模块测试），验证自定义密钥白名单偷渡、多编码/切片绕过、Shell LOLBins、SQL 词法绕过、嵌套 JSON/列表绕过、行内 `KEY=VALUE` 提取回归、磁盘零明文落盘以及 `<5ms` p99 热路径延迟（256 活跃指纹 + 4 KiB 负载实测 p99 **`2.185ms`**）。
+- **公开对抗绕过基准集（`tests/test_bypass_benchmark.py`）**：包含 **79** 条公开确定性测试（全量 **272** passed pytest 用例的一部分，另有 **41** 条 TS/JS 扫描测试与 **8** 条 Python 跨模块测试），验证自定义密钥白名单偷渡、多编码/切片绕过、Shell LOLBins、SQL 词法绕过、嵌套 JSON/列表绕过、行内 `KEY=VALUE` 提取回归、磁盘零明文落盘以及 `<5ms` p99 热路径延迟（256 活跃指纹 + 4 KiB 负载实测 p99 **`2.185ms`**）。
 - **零守护进程与可验证审计**：跨进程 SQLite WAL 污点存储（`~/.taintseal/state.db`，`0600`）、绑参一次性 HITL 审批令牌与 SHA-256 哈希链式 `audit.jsonl`。
 - **纯静态 GitHub Action**：自动生成 PR 爆炸半径 Diff 并上传 SARIF 2.1.0，CI 中绝不启动 PR MCP Server。
 
@@ -430,6 +431,7 @@ profiles:
 ### 完整 CLI 速查
 
 ```bash
+taintseal --version   # 或：python -m taintseal --version
 taintseal scan [PATH] [--sarif out.sarif] [--mermaid] [--json] [--fail-on high|critical] [--include-user-configs] [--include-tests]
 taintseal init [PATH] [--introspect] [--enforce]
 taintseal wrap --mcp .mcp.json --claude-code .claude/settings.json --policy agent-policy.yaml [--profile ide:claude-code]

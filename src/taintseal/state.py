@@ -537,7 +537,7 @@ class SessionStateStore:
         ttl_seconds: int = 300,
     ) -> str:
         now = time.time()
-        token_id = f"tg_{secrets.token_hex(4)}"
+        token_id = f"ts_{secrets.token_hex(4)}"
 
         def _op(conn: sqlite3.Connection) -> str:
             conn.execute(

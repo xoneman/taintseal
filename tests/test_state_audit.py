@@ -115,7 +115,7 @@ def test_approval_token_rejects_arg_swap_replay_and_expiry(tmp_path: Path):
     d_ok = compute_args_digest({"cmd": "pytest"})
     d_evil = compute_args_digest({"cmd": "rm -rf /"})
     tok = store.create_approval_token("s1", "ide:claude-code", "native", "Bash", d_ok, ttl_seconds=60)
-    assert tok.startswith("tg_")
+    assert tok.startswith("ts_")
     assert store.consume_approval_if_valid("s1", "ide:claude-code", "native", "Bash", d_ok) is None
     approved = store.approve_token(tok)
     assert approved.status == "APPROVED_ONCE"
