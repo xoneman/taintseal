@@ -8,6 +8,14 @@
 
 All notable changes to TaintSeal are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [Unreleased]
+
+#### Added
+- Shared transport-agnostic `MCPMessageInterceptor` and `InterceptorActions` extracted from `src/taintseal/proxy.py` with fail-closed JSON-RPC batch array rejection (`-32600`) and internal `tools/list` recheck failure locking.
+- Pure-stdlib, zero-daemon remote MCP runtime proxy (`src/taintseal/remote_proxy.py`, CLI `taintseal proxy-remote`) supporting Streamable HTTP (JSON, incremental UTF-8 SSE framing, `202`/`204`, `Mcp-Session-Id`, `MCP-Protocol-Version`, best-effort shutdown `DELETE`) and Legacy HTTP+SSE (`event: endpoint` same-origin validation, blocking idle reader with clean `shutdown(SHUT_RDWR)` teardown), with `--transport auto` (never falling back on `401`/`403`/`3xx`/TLS errors), `--header-env HEADER=ENV_VAR` (zero plaintext CLI/`ps` credentials), strict TLS verification, redirect refusal without header forwarding, `16 MiB` bounded framing, and sanitized URL/auth error guidance.
+- Lossless, idempotent remote MCP `wrap`/`unwrap` (`src/taintseal/scanner/init_gen.py`): stores sensitive `headers` in server `env` (`TAINTSEAL_HDR_*`) without sidecar files, preserves `url`/`serverUrl`, `type`, existing `env`, and extra non-sensitive fields, skips headerless remote entries by default (opt-in via `taintseal wrap --include-remote-no-auth`), restores remote servers with sanitized `TS003` URLs during `taintseal scan`, and adds strict `proxy-remote` deferral checks in `src/taintseal/hooks/claude_code.py`.
+- Automated AST guardrail `test_remote_proxy_stdlib_and_tls_safety_invariants` in `tests/test_github_action.py` verifying zero `subprocess`, `urllib.request`, `CERT_NONE`, or `check_hostname = False` in `remote_proxy.py`.
+
 ### [0.1.2] - 2026-12-29
 
 #### Added
@@ -58,6 +66,14 @@ Inaugural public release of **TaintSeal** (deterministic Information-Flow Contro
 ## 中文
 
 本文档记录 TaintSeal 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+### [Unreleased]
+
+#### 新增
+- 从 `src/taintseal/proxy.py` 抽出共享、传输无关的 `MCPMessageInterceptor` 与 `InterceptorActions`，新增 JSON-RPC batch 数组 Fail-Closed 拒收（`-32600`）与内部 `tools/list` 重校验失败保持锁定机制。
+- 新增纯 stdlib、零守护进程远程 MCP 运行时代理（`src/taintseal/remote_proxy.py`，CLI `taintseal proxy-remote`）：支持 Streamable HTTP（JSON、增量 UTF-8 SSE 分帧、`202`/`204`、`Mcp-Session-Id`、`MCP-Protocol-Version`、退出时 best-effort `DELETE`）与 Legacy HTTP+SSE（`event: endpoint` 同源校验、阻塞式空闲读取与 `shutdown(SHUT_RDWR)` 干净退出），支持 `--transport auto`（遇 `401`/`403`/`3xx`/TLS 错误绝不回退）、`--header-env HEADER=ENV_VAR`（CLI/`ps` 零明文凭据）、严格 TLS 校验、禁重定向不转发鉴权头、`16 MiB` 载荷上限与脱敏 URL/鉴权引导。
+- 升级智能、幂等、100% 无损的远程 MCP `wrap`/`unwrap`（`src/taintseal/scanner/init_gen.py`）：零 sidecar 将敏感 `headers` 移入 `env`（`TAINTSEAL_HDR_*`），精确还原 `url`/`serverUrl`、`type`、既有 `env` 与额外非敏感字段，默认跳过无 `headers` 的远程项（支持 `--include-remote-no-auth` 显式接管），`taintseal scan` 可还原远程条目并输出脱敏 `TS003`，并在 `src/taintseal/hooks/claude_code.py` 增加严格的 `proxy-remote` 去重校验。
+- 在 `tests/test_github_action.py` 新增自动化 AST 门禁 `test_remote_proxy_stdlib_and_tls_safety_invariants`，校验 `remote_proxy.py` 零 `subprocess`、零 `urllib.request`、零 `CERT_NONE` 与零 `check_hostname = False`。
 
 ### [0.1.2] - 2026-12-29
 

@@ -7,9 +7,9 @@
 ## English
 
 **Last Updated:** 2026-12-29
-**Branch:** `main`
+**Branch:** `feat/v1-4a-remote-mcp-proxy` (branched from `main` @ `6b9c4b0`)
 **Remote:** `https://github.com/xoneman/taintseal` (public)
-**Test Suite:** `.venv/bin/python -m pytest -v` → **272 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`)
+**Test Suite:** `.venv/bin/python -m pytest -v` → **297 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **13** in `tests/test_remote_proxy.py`, **5** in `tests/test_remote_wrap_hook.py`)
 
 ## Completed Milestones
 
@@ -141,6 +141,23 @@
   3. Module-level `const name = "..."` tool name and `const config = { ... }` options resolution (`servers/src/everything`: 0 → 26 tools extracted).
   4. Enclosing factory-function scope indexing for `const mgr = new Class(...)`, local `const handler`, and curried `const deleteHandler = (k) => async (...) => ...` (`servers/src/memory`: 0 → 6 tagged tools incl. `sink:persistent_memory`; `servers/src/filesystem`: 9 → 12 tagged tools incl. `delete_file`/`delete_directory` `sink:privileged_write`).
 
+### V1.4a Zero-Daemon Remote MCP Runtime Proxy (`feat/v1-4a-remote-mcp-proxy`) — Review Pending
+- **Shared `MCPMessageInterceptor` (`src/taintseal/proxy.py`)**: Extracted transport-agnostic JSON-RPC 2.0 IFC state machine (`InterceptorActions` + `MCPMessageInterceptor`), rejected JSON-RPC batch arrays fail-closed (`-32600`), locked internal `tools/list` recheck IDs fail-closed on transport error, and preserved `MCPStdioProxy` backward compatibility (`<5ms` p99 local interception gate with 256 active fingerprints).
+- **Pure-stdlib `MCPRemoteProxy` (`src/taintseal/remote_proxy.py`)**: Implemented Streamable HTTP (JSON + incremental UTF-8 SSE framing + `202`/`204` + `Mcp-Session-Id` + `MCP-Protocol-Version` + best-effort `DELETE`) and Legacy HTTP+SSE (`event: endpoint` strict same-origin validation + blocking idle stream with `shutdown(SHUT_RDWR)` teardown), `--transport auto` (no fallback on `401`/`403`/`3xx`/TLS errors), `--header-env HEADER=ENV_VAR` zero-plaintext secret injection, strict TLS (`CERT_REQUIRED`, `check_hostname=True`), redirect refusal without header forwarding, `16 MiB` bounded framing, and cross-process WAL `R2`/`R3-VALUE` E2E verification.
+- **Lossless `wrap`/`unwrap`, scanner restore & strict Hook deferral**: Upgraded `src/taintseal/scanner/init_gen.py` (zero sidecar, exact `url`/`serverUrl`, `type`, colliding header env hashing, existing `env`, extra fields, default-skip headerless + `--include-remote-no-auth`, atomic CRLF/missing-env checks), `src/taintseal/scanner/mcp_config.py` + `graph.py` (`_unwrap_remote_proxy_command` + sanitized `TS003`), `src/taintseal/hooks/claude_code.py` (strict `proxy-remote` deferral + 6 paired positive spoofing counterparts), and `src/taintseal/cli.py` (`taintseal proxy-remote` with pre-engine fail-closed validation and zero stray files).
+
+#### V1.4a Acceptance Criteria (AC1–AC7)
+
+| ID | Criterion | Verified Result | Status |
+| :--- | :--- | :--- | :--- |
+| **AC1** | Shared kernel zero regression | `test_proxy_mcp.py` + `test_review_fixes.py` + `test_minor_polish.py` (**25/25** passed) | PASS |
+| **AC2** | Dual protocol & cross-process taint loop | `test_remote_proxy.py` (**13/13** passed, incl. remote `fetch` + local `stdio` `filesystem`/`memory` WAL `R2`/`R3-VALUE` & valid `audit.jsonl`) | PASS |
+| **AC3** | Security & adversarial boundaries (Fail-Closed) | Batch rejection, `list_changed` lock, cross-origin/redirect/401/TLS/oversize, zero plaintext secrets, Hook 6× spoof counterparts PASSED | PASS |
+| **AC4** | Smart `wrap`/`unwrap` & Hook interop | `test_remote_wrap_hook.py` (**5/5**) + `test_cli_wrap_init.py` (**9/9**) + `test_scanner_v1_1.py` (**5/5**, unmodified) PASSED | PASS |
+| **AC5** | Hard architecture red lines & latency budget | AST deps strictly `{"pydantic", "pyyaml", "typer", "rich"}`; `remote_proxy.py` stdlib/TLS guardrail PASSED; interceptor p99 `<5ms` PASSED | PASS |
+| **AC6** | Docs, dual-mode tests & CI | `.venv/bin/python -m pytest -v` & `.venv/bin/pytest -q` (**297 passed**); demo/CLI smoke next; CI pending push | PASS (local) |
+| **AC7** | Two-gate adversarial review | Pending whole-branch read-only red-team review (Task 7) | PENDING |
+
 ## Codebase Architecture Map
 
 **Total:** **14,859 LOC** (`src/taintseal/`, `action/`, `scripts/`) · **10,078 LOC** (`tests/`, **272 passed**)
@@ -153,11 +170,11 @@
 | Classifiers | `src/taintseal/classifiers.py` | 452 | Argument-conditional rules & scoped recursive `_iter_arg_strings` |
 | State & Audit | `src/taintseal/state.py`, `audit.py` | 617 / 114 | SQLite WAL cross-process taint store (`0600`) & SHA-256 hash-chained `audit.jsonl` |
 | Models / Policy / Presets | `models.py`, `policy.py`, `presets.py` | 335 / 54 / 335 | Lattice models, YAML policy/lockfile loader, 11 built-in MCP presets |
-| Runtime Surfaces | `proxy.py`, `hooks/claude_code.py`, `sdk.py` | 410 / 153 / 211 | Async MCP `stdio` proxy, Claude Code hooks, in-process Python SDK |
-| CLI & CI | `cli.py`, `action/pr_comment.py`, `scripts/benchmark_repos.py` | 373 / 199 / 68 | CLI surface, pure-static PR blast-radius diff, repo benchmark harness |
+| Runtime Surfaces | `proxy.py`, `remote_proxy.py`, `hooks/claude_code.py`, `sdk.py` | 489 / 993 / 177 / 211 | Shared `MCPMessageInterceptor`, async `stdio` proxy, pure-stdlib remote HTTP/SSE proxy, Claude Code hooks, Python SDK |
+| CLI & CI | `cli.py`, `action/pr_comment.py`, `scripts/benchmark_repos.py` | 517 / 199 / 68 | CLI surface (incl. `proxy-remote`), pure-static PR blast-radius diff, repo benchmark harness |
 | Static Scanners | `scanner/ts_js_scanner.py` | 5,457 | Pure-stdlib 4-pass TS/JS MCP & Agent scanner (refactor candidate in V1.4) |
-| Static Scanners | `scanner/python_ast.py`, `mcp_config.py` | 1,600 / 606 | Two-pass Python AST 2-hop cross-module scanner & MCP/IDE config discovery |
-| Graph & Init | `scanner/graph.py`, `scanner/init_gen.py` | 263 / 221 | Capability graph, `TS001`–`TS003`, SARIF/Mermaid, starter policy & lockfile |
+| Static Scanners | `scanner/python_ast.py`, `mcp_config.py` | 1,600 / 659 | Two-pass Python AST 2-hop cross-module scanner & MCP/IDE config discovery |
+| Graph & Init | `scanner/graph.py`, `scanner/init_gen.py` | 264 / 442 | Capability graph, `TS001`–`TS003`, SARIF/Mermaid, lossless `wrap`/`unwrap`, starter policy & lockfile |
 
 ## Key References
 - Overview & CLI Reference: `README.md`
@@ -184,9 +201,9 @@
 ## 中文
 
 **最后更新：** 2026-12-29  
-**分支：** `main`  
+**分支：** `feat/v1-4a-remote-mcp-proxy`（基于 `main` @ `6b9c4b0`）  
 **远端：** `https://github.com/xoneman/taintseal`（公开仓库）  
-**测试套件：** `.venv/bin/python -m pytest -v` → **272 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条）
+**测试套件：** `.venv/bin/python -m pytest -v` → **297 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **13** 条、`tests/test_remote_wrap_hook.py` **5** 条）
 
 ### 已完成里程碑
 
@@ -286,6 +303,23 @@
   3. 支持模块级 `const name = "..."` 工具名与 `const config = { ... }` 配置对象解析（`servers/src/everything`：0 → 26 个工具）。
   4. 支持工厂函数外层作用域内的 `const mgr = new Class(...)`、局部 `const handler` 及柯里化 `const deleteHandler = (k) => async (...) => ...` 解析（`servers/src/memory`：0 → 6 个含标签工具，含 `sink:persistent_memory`；`servers/src/filesystem`：9 → 12 个含标签工具，含 `delete_file`/`delete_directory` `sink:privileged_write`）。
 
+#### V1.4a 零守护进程远程 MCP 运行时代理（`feat/v1-4a-remote-mcp-proxy`）—— 待全分支审阅
+- **共享 `MCPMessageInterceptor`（`src/taintseal/proxy.py`）**：抽出传输无关的 JSON-RPC 2.0 IFC 状态机（`InterceptorActions` + `MCPMessageInterceptor`），对 JSON-RPC batch 数组 Fail-Closed 拒收（`-32600`），内部 `tools/list` 重校验失败保持锁定，并完整保留 `MCPStdioProxy` 向后兼容性（256 指纹热路径 p99 `<5ms`）。
+- **纯 stdlib `MCPRemoteProxy`（`src/taintseal/remote_proxy.py`）**：支持 Streamable HTTP（JSON + 增量 UTF-8 SSE 分帧 + `202`/`204` + `Mcp-Session-Id` + `MCP-Protocol-Version` + 退出 best-effort `DELETE`）与 Legacy HTTP+SSE（`event: endpoint` 严格同源校验 + 阻塞式空闲流与 `shutdown(SHUT_RDWR)` 干净退出），支持 `--transport auto`（`401`/`403`/`3xx`/TLS 绝不回退）、`--header-env HEADER=ENV_VAR` 零明文凭据注入、严格 TLS（`CERT_REQUIRED`、`check_hostname=True`）、禁重定向不转发鉴权头、`16 MiB` 载荷上限与跨进程 WAL `R2`/`R3-VALUE` 端到端闭环。
+- **无损 `wrap`/`unwrap`、扫描器还原与严格 Hook 去重**：升级 `src/taintseal/scanner/init_gen.py`（零 sidecar，精确还原 `url`/`serverUrl`、`type`、冲突 Header 哈希命名、既有 `env` 与额外非敏感字段，默认跳过无 `headers` 远程项并支持 `--include-remote-no-auth`，CRLF/缺 `env` 原子失败）、`src/taintseal/scanner/mcp_config.py` + `graph.py`（`_unwrap_remote_proxy_command` 与脱敏 `TS003`）、`src/taintseal/hooks/claude_code.py`（严格 `proxy-remote` 去重 + 6 组配对正向伪造对照）与 `src/taintseal/cli.py`（`taintseal proxy-remote` 预校验零残留文件）。
+
+#### V1.4a 验收标准（AC1–AC7）
+
+| ID | 验收项 | 实测结果 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **AC1** | 共享内核零回归 | `test_proxy_mcp.py` + `test_review_fixes.py` + `test_minor_polish.py`（**25/25** 通过） | PASS |
+| **AC2** | 双协议与跨进程污点闭环 | `test_remote_proxy.py`（**13/13** 通过，含远程 `fetch` + 本地 `stdio` `filesystem`/`memory` WAL `R2`/`R3-VALUE` 与合法 `audit.jsonl`） | PASS |
+| **AC3** | 安全与对抗边界（Fail-Closed） | Batch 拒收、`list_changed` 锁定、跨源/重定向/401/TLS/超限、零明文凭据、Hook 6 组伪造正向对照全部通过 | PASS |
+| **AC4** | 智能 `wrap`/`unwrap` 与 Hook 协同 | `test_remote_wrap_hook.py`（**5/5**）+ `test_cli_wrap_init.py`（**9/9**）+ `test_scanner_v1_1.py`（**5/5**，未改动）全部通过 | PASS |
+| **AC5** | 硬架构红线与延迟预算 | AST 依赖严格等于 `{"pydantic", "pyyaml", "typer", "rich"}`；`remote_proxy.py` stdlib/TLS 门禁通过；拦截器 p99 `<5ms` 通过 | PASS |
+| **AC6** | 文档、双模式测试与 CI | `.venv/bin/python -m pytest -v` 与 `.venv/bin/pytest -q`（**297 passed**）；demo/CLI 冒烟紧随执行；CI 待推送 | PASS（本地） |
+| **AC7** | 两头闸门审查 | 待执行全分支只读安全红队对抗审查（Task 7） | PENDING |
+
 ### 代码库架构地图
 
 **总计：** **14,859 行**（`src/taintseal/`、`action/`、`scripts/`）· **10,078 行**（`tests/`，**272 passed**）
@@ -298,11 +332,11 @@
 | 分类器 | `src/taintseal/classifiers.py` | 452 | 参数条件化规则与受限递归 `_iter_arg_strings` |
 | 状态与审计 | `src/taintseal/state.py`、`audit.py` | 617 / 114 | SQLite WAL 跨进程污点库（`0600`）与 SHA-256 哈希链 `audit.jsonl` |
 | 模型 / 策略 / Preset | `models.py`、`policy.py`、`presets.py` | 335 / 54 / 335 | 污点格模型、YAML 策略与锁文件加载、11 个内置 MCP Preset |
-| 运行时接入面 | `proxy.py`、`hooks/claude_code.py`、`sdk.py` | 410 / 153 / 211 | 异步 MCP `stdio` 代理、Claude Code Hook、进程内 Python SDK |
-| CLI 与 CI | `cli.py`、`action/pr_comment.py`、`scripts/benchmark_repos.py` | 373 / 199 / 68 | CLI 入口、纯静态 PR 爆炸半径 Diff、开源仓库基准脚本 |
+| 运行时接入面 | `proxy.py`、`remote_proxy.py`、`hooks/claude_code.py`、`sdk.py` | 489 / 993 / 177 / 211 | 共享 `MCPMessageInterceptor`、异步 `stdio` 代理、纯 stdlib 远程 HTTP/SSE 代理、Claude Code Hook、Python SDK |
+| CLI 与 CI | `cli.py`、`action/pr_comment.py`、`scripts/benchmark_repos.py` | 517 / 199 / 68 | CLI 入口（含 `proxy-remote`）、纯静态 PR 爆炸半径 Diff、开源仓库基准脚本 |
 | 静态扫描器 | `scanner/ts_js_scanner.py` | 5,457 | 纯 stdlib 4 遍 TS/JS MCP 与 Agent 扫描器（V1.4 拆分候选） |
-| 静态扫描器 | `scanner/python_ast.py`、`mcp_config.py` | 1,600 / 606 | Python AST 两遍 2 跳跨模块扫描器与 MCP/IDE 配置发现 |
-| 图与初始化 | `scanner/graph.py`、`scanner/init_gen.py` | 263 / 221 | 能力图、`TS001`–`TS003`、SARIF/Mermaid、初始策略与锁文件 |
+| 静态扫描器 | `scanner/python_ast.py`、`mcp_config.py` | 1,600 / 659 | Python AST 两遍 2 跳跨模块扫描器与 MCP/IDE 配置发现 |
+| 图与初始化 | `scanner/graph.py`、`scanner/init_gen.py` | 264 / 442 | 能力图、`TS001`–`TS003`、SARIF/Mermaid、无损 `wrap`/`unwrap`、初始策略与锁文件 |
 
 ### 关键参考
 - 项目总览与 CLI 速查：`README.md`
