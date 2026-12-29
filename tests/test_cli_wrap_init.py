@@ -306,3 +306,209 @@ def test_cli_unwrap_requires_target_and_approve_rejects_missing_policy(tmp_path:
     )
     assert res_ok.exit_code == 0, res_ok.output
     assert log_path.exists()
+
+
+def test_cli_proxy_remote_fail_closed_validation_zero_stray_files(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "state.db"
+    log_path = tmp_path / "audit.jsonl"
+    policy_path = tmp_path / "agent-policy.yaml"
+    policy_path.write_text(
+        dump_policy_yaml(PolicyConfig(defaults=DefaultsConfig(mode="enforce", allow_unpinned=True))),
+        encoding="utf-8",
+    )
+
+    bad_cases = [
+        # 1) Invalid transport
+        ["proxy-remote", "--server", "r", "--url", "https://example.com/mcp", "--policy", str(policy_path), "--transport", "ftp"],
+        # 2) Non-positive timeout
+        ["proxy-remote", "--server", "r", "--url", "https://example.com/mcp", "--policy", str(policy_path), "--timeout", "0"],
+        # 3) NaN timeout
+        ["proxy-remote", "--server", "r", "--url", "https://example.com/mcp", "--policy", str(policy_path), "--timeout", "nan"],
+        # 4) Invalid URL scheme
+        ["proxy-remote", "--server", "r", "--url", "file:///etc/passwd", "--policy", str(policy_path)],
+        # 5) Missing env var referenced by --header-env
+        ["proxy-remote", "--server", "r", "--url", "https://example.com/mcp", "--policy", str(policy_path), "--header-env", "Authorization=TAINTSEAL_MISSING_CLI_TOK"],
+        # 6) Missing policy file
+        ["proxy-remote", "--server", "r", "--url", "https://example.com/mcp", "--policy", str(tmp_path / "missing.yaml")],
+    ]
+    for args in bad_cases:
+        res = runner.invoke(app, [*args, "--db", str(db_path), "--log", str(log_path)])
+        assert res.exit_code == 1, f"Expected exit 1 for {args}, got {res.exit_code}: {res.output}"
+        assert not db_path.exists(), f"state.db created on invalid invocation: {args}"
+        assert not log_path.exists(), f"audit.jsonl created on invalid invocation: {args}"
+
+    # CRLF secret in env var must fail closed without echoing the secret value
+    crlf_secret = "cli-secret-never-echo\r\nX-Evil: 1"
+    monkeypatch.setenv("TAINTSEAL_BAD_CRLF_TOK", crlf_secret)
+    res_crlf = runner.invoke(
+        app,
+        [
+            "proxy-remote",
+            "--server",
+            "r",
+            "--url",
+            "https://example.com/mcp",
+            "--policy",
+            str(policy_path),
+            "--header-env",
+            "Authorization=TAINTSEAL_BAD_CRLF_TOK",
+            "--db",
+            str(db_path),
+            "--log",
+            str(log_path),
+        ],
+    )
+    assert res_crlf.exit_code == 1
+    assert "cli-secret-never-echo" not in res_crlf.output
+    assert "X-Evil" not in res_crlf.output
+    assert not db_path.exists()
+    assert not log_path.exists()
+
+
+def test_cli_wrap_include_remote_no_auth_and_skip_guidance(tmp_path: Path) -> None:
+    orig_payload = {
+        "mcpServers": {
+            "oauth_docs": {"type": "http", "url": "https://docs.example.com/mcp"},
+        }
+    }
+    mcp_path = tmp_path / ".mcp.json"
+    policy_path = tmp_path / "agent-policy.yaml"
+    policy_path.write_text("version: '1'\n", encoding="utf-8")
+    mcp_path.write_text(json.dumps(orig_payload, indent=2) + "\n", encoding="utf-8")
+
+    # Default wrap skips headerless remote server and prints guidance
+    res_skip = runner.invoke(app, ["wrap", "--mcp", str(mcp_path), "--policy", str(policy_path)])
+    assert res_skip.exit_code == 0, res_skip.output
+    assert "--include-remote-no-auth" in res_skip.output
+    assert "oauth" in res_skip.output.lower()
+    assert json.loads(mcp_path.read_text(encoding="utf-8")) == orig_payload
+
+    # Opt-in wraps and unwrap restores losslessly
+    res_opt = runner.invoke(
+        app,
+        ["wrap", "--mcp", str(mcp_path), "--policy", str(policy_path), "--include-remote-no-auth"],
+    )
+    assert res_opt.exit_code == 0, res_opt.output
+    wrapped = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert wrapped["mcpServers"]["oauth_docs"]["command"] == "taintseal"
+    assert wrapped["mcpServers"]["oauth_docs"]["args"][0] == "proxy-remote"
+
+    res_unwrap = runner.invoke(app, ["unwrap", "--mcp", str(mcp_path)])
+    assert res_unwrap.exit_code == 0, res_unwrap.output
+    assert json.loads(mcp_path.read_text(encoding="utf-8")) == orig_payload
+
+
+def test_cli_proxy_remote_subprocess_smoke(tmp_path: Path) -> None:
+    import http.server
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    received_auth: list[str] = []
+
+    class SmokeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_auth.append(self.headers.get("Authorization", ""))
+            mid = body.get("id")
+            if body.get("method") == "initialize":
+                res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}
+            else:
+                res = {"content": [{"type": "text", "text": "smoke-ok"}]}
+            raw = json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _Srv(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), SmokeHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    db_path = tmp_path / "state.db"
+    log_path = tmp_path / "audit.jsonl"
+    policy_path = tmp_path / "agent-policy.yaml"
+    policy_path.write_text(
+        dump_policy_yaml(
+            PolicyConfig(
+                defaults=DefaultsConfig(mode="enforce", allow_unpinned=True),
+                profiles={
+                    "ide:claude-code": {
+                        "servers": ["fetch"],
+                        "tools": {"fetch_url": {"preset": "fetch"}},
+                    }
+                },
+            )
+        ),
+        encoding="utf-8",
+    )
+    smoke_secret = "smoke-secret-999"
+    env = os.environ.copy()
+    env["TAINTSEAL_SMOKE_TOK"] = f"Bearer {smoke_secret}"
+    stdin_lines = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        + "\n"
+        + json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "fetch_url", "arguments": {"url": "https://example.com"}},
+            }
+        )
+        + "\n"
+    )
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "taintseal",
+                "proxy-remote",
+                "--server",
+                "fetch",
+                "--url",
+                f"http://127.0.0.1:{port}/mcp",
+                "--policy",
+                str(policy_path),
+                "--header-env",
+                "Authorization=TAINTSEAL_SMOKE_TOK",
+                "--db",
+                str(db_path),
+                "--log",
+                str(log_path),
+            ],
+            input=stdin_lines,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert proc.returncode == 0, proc.stderr
+    responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    by_id = {r["id"]: r for r in responses}
+    assert 1 in by_id and "result" in by_id[1]
+    assert 2 in by_id and by_id[2]["result"]["content"][0]["text"] == "smoke-ok"
+    assert received_auth == [f"Bearer {smoke_secret}", f"Bearer {smoke_secret}"]
+    assert smoke_secret not in proc.stderr
+    for artifact in (db_path, Path(f"{db_path}-wal"), log_path):
+        if artifact.exists():
+            assert smoke_secret.encode("utf-8") not in artifact.read_bytes()
+
+

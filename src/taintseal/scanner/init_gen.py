@@ -276,6 +276,13 @@ def wrap_mcp_config(
         )
         existing_keys = set(env_map.keys())
         orig_type = spec.get("type") if isinstance(spec.get("type"), str) else None
+        norm_type = orig_type.strip().lower().replace("_", "-") if orig_type else ""
+        if norm_type == "sse":
+            inferred_transport = "sse"
+        elif norm_type in ("http", "streamable-http"):
+            inferred_transport = "streamable-http"
+        else:
+            inferred_transport = "auto"
 
         proxy_args = [
             "proxy-remote",
@@ -287,6 +294,8 @@ def wrap_mcp_config(
             resolved_policy,
             "--profile",
             profile,
+            "--transport",
+            inferred_transport,
         ]
         if url_key != "url":
             proxy_args.extend(["--url-key", url_key])

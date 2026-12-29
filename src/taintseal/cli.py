@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sys
 import time
@@ -21,6 +22,12 @@ from taintseal.hooks.claude_code import run_claude_code_hook_stdio
 from taintseal.models import AuditEntry, DecisionAction
 from taintseal.policy import dump_policy_yaml, load_lockfile, load_policy, save_lockfile
 from taintseal.proxy import MCPStdioProxy
+from taintseal.remote_proxy import (
+    MCPRemoteProxy,
+    RemoteTransportError,
+    resolve_header_envs,
+    validate_remote_url,
+)
 from taintseal.scanner import (
     analyze_profiles,
     discover_host_configs,
@@ -189,6 +196,11 @@ def cmd_wrap(
     claude_code: Optional[Path] = typer.Option(None, "--claude-code", help="Path to .claude/settings.json."),
     policy: Path = typer.Option(Path("agent-policy.yaml"), "--policy", help="Path to agent-policy.yaml."),
     profile: str = typer.Option("ide:claude-code", "--profile", help="Policy profile name."),
+    include_remote_no_auth: bool = typer.Option(
+        False,
+        "--include-remote-no-auth",
+        help="Also wrap remote HTTP/SSE MCP servers without static headers (may override host native OAuth).",
+    ),
 ) -> None:
     """Idempotently wrap MCP configs and/or install Claude Code native hooks."""
     if mcp is None and claude_code is None:
@@ -198,8 +210,22 @@ def cmd_wrap(
         if not mcp.exists():
             typer.echo(f"Error: MCP config file not found: {mcp}", err=True)
             raise typer.Exit(code=1)
-        wrap_mcp_config(mcp, policy, profile=profile)
+        skipped_remote: list[str] = []
+        wrap_mcp_config(
+            mcp,
+            policy,
+            profile=profile,
+            include_remote_no_auth=include_remote_no_auth,
+            skipped_remote=skipped_remote,
+        )
         console.print(f"Wrapped MCP servers in {mcp}.")
+        if skipped_remote:
+            joined = ", ".join(skipped_remote)
+            console.print(
+                f"[yellow]Skipped remote MCP server(s) without static headers:[/yellow] {joined}. "
+                "Left untouched to preserve native host OAuth login (Claude Code hooks remain active). "
+                "Re-run with --include-remote-no-auth to wrap them explicitly."
+            )
     if claude_code is not None:
         install_claude_code_hooks(claude_code, policy, profile=profile)
         console.print(f"Installed Claude Code hooks in {claude_code}.")
@@ -269,6 +295,97 @@ def cmd_proxy(
     except FileNotFoundError:
         typer.echo(f"Error: downstream MCP server executable not found: {cmd[0]}", err=True)
         raise typer.Exit(code=1)
+    raise typer.Exit(code=rc)
+
+
+@app.command("proxy-remote")
+def cmd_proxy_remote(
+    server: str = typer.Option(..., "--server", help="Logical MCP server name."),
+    url: str = typer.Option(..., "--url", help="Upstream remote MCP HTTP/HTTPS URL."),
+    policy: Path = typer.Option(..., "--policy", help="Path to agent-policy.yaml."),
+    transport: str = typer.Option(
+        "auto",
+        "--transport",
+        help="Remote MCP transport (auto|streamable-http|sse).",
+    ),
+    header_env: Optional[list[str]] = typer.Option(
+        None,
+        "--header-env",
+        help="Repeatable HEADER=ENV_VAR mapping (never pass secret values on CLI).",
+    ),
+    profile: str = typer.Option("ide:claude-code", "--profile", help="Policy profile name."),
+    session: Optional[str] = typer.Option(None, "--session", help="Explicit session key override."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Custom SQLite state DB path."),
+    log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
+    headless: bool = typer.Option(
+        False,
+        "--headless",
+        help="Disable interactive HITL approval tokens (also auto-enabled when CI=true).",
+    ),
+    timeout: float = typer.Option(30.0, "--timeout", help="HTTP request/handshake timeout in seconds."),
+    url_key: str = typer.Option("url", "--url-key", hidden=True),
+    orig_type: Optional[str] = typer.Option(None, "--orig-type", hidden=True),
+    orig_empty_headers: bool = typer.Option(False, "--orig-empty-headers", hidden=True),
+    orig_had_env: bool = typer.Option(False, "--orig-had-env", hidden=True),
+) -> None:
+    """Run zero-daemon stdio <-> Remote HTTP/SSE MCP proxy enforcing deterministic IFC policies."""
+    _ = (url_key, orig_type, orig_empty_headers, orig_had_env)
+    norm_transport = transport.strip().lower()
+    if norm_transport not in ("auto", "streamable-http", "sse"):
+        typer.echo(
+            f"Error: invalid --transport '{transport}' (expected auto, streamable-http, or sse).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if not math.isfinite(timeout) or timeout <= 0:
+        typer.echo("Error: --timeout must be a finite positive number.", err=True)
+        raise typer.Exit(code=1)
+    try:
+        validate_remote_url(url)
+        headers = resolve_header_envs(list(header_env or []))
+    except RemoteTransportError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+    if not policy.exists():
+        typer.echo(f"Error: policy file not found: {policy}", err=True)
+        raise typer.Exit(code=1)
+
+    engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
+    session_key = SessionStateStore.derive_session_key(
+        policy.parent.resolve(strict=False),
+        explicit_id=session or os.environ.get("TAINTSEAL_SESSION_ID"),
+    )
+    proxy = MCPRemoteProxy(
+        server_name=server,
+        url=url,
+        engine=engine,
+        profile=profile,
+        session_key=session_key,
+        transport=norm_transport,
+        headers=headers,
+        timeout=timeout,
+    )
+
+    async def _run() -> int:
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=16 * 1024 * 1024)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+        class _RawStdout:
+            def write(self, data: bytes) -> None:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+
+            async def drain(self) -> None:
+                return None
+
+        return await proxy.run(reader, _RawStdout())
+
+    try:
+        rc = asyncio.run(_run())
+    finally:
+        engine.store.close()
     raise typer.Exit(code=rc)
 
 

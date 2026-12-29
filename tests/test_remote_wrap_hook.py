@@ -65,7 +65,15 @@ def test_wrap_remote_with_headers_idempotent_and_lossless_unwrap(tmp_path: Path)
         assert spec["command"] == "taintseal"
         assert spec["args"][0] == "proxy-remote"
         assert "--url" in spec["args"]
+        assert "--transport" in spec["args"]
         assert "url" not in spec and "serverUrl" not in spec and "headers" not in spec
+
+    def _flag_val(args: list[str], flag: str) -> str:
+        return args[args.index(flag) + 1]
+
+    assert _flag_val(wrapped["mcpServers"]["collide"]["args"], "--transport") == "streamable-http"
+    assert _flag_val(wrapped["mcpServers"]["cursor_style"]["args"], "--transport") == "auto"
+    assert _flag_val(wrapped["mcpServers"]["empty_env"]["args"], "--transport") == "streamable-http"
 
     # Zero plaintext secrets in CLI args
     all_args_text = json.dumps([wrapped["mcpServers"][k]["args"] for k in wrapped["mcpServers"]])
