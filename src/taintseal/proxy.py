@@ -114,6 +114,26 @@ class MCPMessageInterceptor:
                     _error_response(None, -32600, "Invalid JSON-RPC request id (must be string, int, or null).")
                 ]
             )
+        if isinstance(msg_id, str) and msg_id.startswith(_INTERNAL_LIST_ID_PREFIX):
+            return InterceptorActions(
+                to_host=[
+                    _error_response(
+                        None,
+                        -32600,
+                        "[TaintSeal] Reserved internal verification request id is not permitted from host.",
+                    )
+                ]
+            )
+        if msg_id is not None and msg_id in self._pending_requests:
+            return InterceptorActions(
+                to_host=[
+                    _error_response(
+                        msg_id,
+                        -32600,
+                        "[TaintSeal] Duplicate in-flight JSON-RPC request id rejected (fail-closed).",
+                    )
+                ]
+            )
 
         method = msg.get("method")
         raw_params = msg.get("params")

@@ -101,17 +101,25 @@ def _unwrap_remote_proxy_command(cmd_parts: list[str]) -> tuple[str, str] | None
     i = 2
     while i < len(cmd_parts):
         tok = cmd_parts[i]
-        if tok in ("--url", "--orig-type", "--transport") and i + 1 < len(cmd_parts):
+        flag: str | None = None
+        val: str | None = None
+        if "=" in tok and tok.startswith("--"):
+            flag, raw_v = tok.split("=", 1)
+            val = raw_v.strip()
+            i += 1
+        elif tok in ("--url", "--orig-type", "--transport") and i + 1 < len(cmd_parts):
+            flag = tok
             val = cmd_parts[i + 1].strip()
-            if tok == "--url" and val:
-                url = val
-            elif tok == "--orig-type" and val:
-                orig_type = val.lower().replace("_", "-")
-            elif tok == "--transport" and val:
-                cli_transport = val.lower().replace("_", "-")
             i += 2
+        else:
+            i += 1
             continue
-        i += 1
+        if flag == "--url" and val:
+            url = val
+        elif flag == "--orig-type" and val:
+            orig_type = val.lower().replace("_", "-")
+        elif flag == "--transport" and val:
+            cli_transport = val.lower().replace("_", "-")
     if not url:
         return None
     if orig_type in {"http", "sse", "streamable-http"}:

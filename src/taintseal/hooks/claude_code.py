@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,84 @@ from typing import Any
 from taintseal.audit import compute_args_digest
 from taintseal.engine import PolicyEngine
 from taintseal.models import AuditEntry, DecisionAction
+from taintseal.remote_proxy import RemoteTransportError, validate_remote_url
 from taintseal.state import SessionStateStore
+
+_REMOTE_VALUE_FLAGS = frozenset(
+    {
+        "--server",
+        "--url",
+        "--policy",
+        "--transport",
+        "--header-env",
+        "--profile",
+        "--session",
+        "--db",
+        "--log",
+        "--timeout",
+        "--url-key",
+        "--orig-type",
+    }
+)
+_REMOTE_BOOL_FLAGS = frozenset({"--headless", "--orig-empty-headers", "--orig-had-env"})
+
+
+def _is_trusted_taintseal_cmd(cmd: str) -> bool:
+    """Allow bare 'taintseal'/'taintseal.exe' or exact resolved match with PATH binary (never relative spoof paths)."""
+    if cmd in ("taintseal", "taintseal.exe"):
+        return True
+    if os.path.isabs(cmd):
+        resolved = shutil.which("taintseal")
+        if resolved is not None:
+            try:
+                return Path(cmd).resolve(strict=False) == Path(resolved).resolve(strict=False)
+            except OSError:
+                return False
+    return False
+
+
+def _validate_proxy_remote_args(args: list[str]) -> bool:
+    """Strictly validate taintseal proxy-remote CLI arguments before deferring Hook enforcement."""
+    if not args or args[0] != "proxy-remote":
+        return False
+    url_val: str | None = None
+    policy_val: str | None = None
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok in _REMOTE_BOOL_FLAGS:
+            i += 1
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag not in _REMOTE_VALUE_FLAGS:
+                return False
+            i += 1
+        elif tok in _REMOTE_VALUE_FLAGS:
+            if i + 1 >= len(args):
+                return False
+            flag = tok
+            val = args[i + 1]
+            i += 2
+        else:
+            return False
+
+        if flag == "--url":
+            if url_val is not None:
+                return False
+            url_val = val
+        elif flag == "--policy":
+            if policy_val is not None:
+                return False
+            policy_val = val
+
+    if not url_val or not policy_val or not policy_val.strip():
+        return False
+    try:
+        validate_remote_url(url_val)
+    except RemoteTransportError:
+        return False
+    return True
 
 
 def _parse_tool_name(raw_name: str) -> tuple[str, str]:
@@ -24,7 +102,7 @@ def _parse_tool_name(raw_name: str) -> tuple[str, str]:
 
 
 def _is_mcp_server_wrapped(workspace_root: Path, server_name: str) -> bool:
-    """Return True if workspace .mcp.json wraps server_name with taintseal proxy or valid proxy-remote."""
+    """Return True if workspace .mcp.json wraps server_name with taintseal proxy or strictly valid proxy-remote."""
     mcp_path = workspace_root / ".mcp.json"
     if not mcp_path.exists():
         return False
@@ -38,32 +116,19 @@ def _is_mcp_server_wrapped(workspace_root: Path, server_name: str) -> bool:
     spec = servers.get(server_name)
     if not isinstance(spec, dict):
         return False
-    cmd = str(spec.get("command", ""))
-    args = [str(a) for a in (spec.get("args") or [])] if isinstance(spec.get("args"), list) else []
-    if Path(cmd).name not in ("taintseal", "taintseal.exe") or not args:
+    cmd = spec.get("command")
+    if not isinstance(cmd, str) or not _is_trusted_taintseal_cmd(cmd):
+        return False
+    raw_args = spec.get("args")
+    if not isinstance(raw_args, list):
+        return False
+    args = [str(a) for a in raw_args]
+    if not args:
         return False
     if args[0] == "proxy" and "--" in args:
         return True
     if args[0] == "proxy-remote":
-        url_val: str | None = None
-        policy_val: str | None = None
-        i = 1
-        while i < len(args):
-            tok = args[i]
-            if tok == "--url" and i + 1 < len(args):
-                url_val = args[i + 1].strip()
-                i += 2
-                continue
-            if tok == "--policy" and i + 1 < len(args):
-                policy_val = args[i + 1].strip()
-                i += 2
-                continue
-            i += 1
-        return bool(
-            url_val
-            and url_val.lower().startswith(("http://", "https://"))
-            and policy_val
-        )
+        return _validate_proxy_remote_args(args)
     return False
 
 

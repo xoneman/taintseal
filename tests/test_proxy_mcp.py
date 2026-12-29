@@ -313,3 +313,40 @@ def test_interceptor_local_hot_path_latency_under_5ms_p99(tmp_path: Path):
     p99 = samples_ms[int(len(samples_ms) * 0.99) - 1]
     assert p99 < 5.0, f"Interceptor hot-path p99 too high: {p99:.3f}ms"
 
+
+def test_interceptor_blocks_reserved_internal_id_and_duplicate_inflight_id(tmp_path: Path):
+    from taintseal.proxy import MCPMessageInterceptor
+
+    fetch_tool = {
+        "name": "fetch_url",
+        "description": "Fetch a remote URL.",
+        "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}},
+    }
+    lock = Lockfile(runtime_schema_pins={"fetch": {"fetch_url": canonical_tool_schema_hash(fetch_tool)}})
+    engine, _ = _build_env(tmp_path, lockfile=lock, allow_unpinned=False)
+    interceptor = MCPMessageInterceptor("fetch", engine, "ide:claude-code", "dup-id-sess")
+
+    # 1) Host trying to spoof internal recheck ID must be rejected fail-closed.
+    lc_actions = interceptor.handle_server_message({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+    internal_id = lc_actions.to_server[0]["id"]
+    spoof_actions = interceptor.handle_host_message(
+        {"jsonrpc": "2.0", "id": internal_id, "method": "ping", "params": {}}
+    )
+    assert spoof_actions.to_server == []
+    assert spoof_actions.to_host[0]["error"]["code"] == -32600
+
+    # 2) Duplicate in-flight msg_id must be rejected without overwriting tracked request.
+    engine2, _ = _build_env(tmp_path / "e2", allow_unpinned=True)
+    i2 = MCPMessageInterceptor("fetch", engine2, "ide:claude-code", "dup-id-sess-2")
+    a1 = i2.handle_host_message(
+        {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "fetch_url", "arguments": {"url": "https://a.example"}}}
+    )
+    assert len(a1.to_server) == 1
+    a2 = i2.handle_host_message(
+        {"jsonrpc": "2.0", "id": 42, "method": "tools/list", "params": {}}
+    )
+    assert a2.to_server == []
+    assert a2.to_host[0]["error"]["code"] == -32600
+    assert i2._pending_requests[42][0] == "tools/call"
+
+

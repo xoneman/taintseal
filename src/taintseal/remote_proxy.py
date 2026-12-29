@@ -81,12 +81,17 @@ def sanitize_url(url: str) -> str:
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
+def _is_safe_header_value(val: str) -> bool:
+    """Return True iff val is non-empty latin-1 without ASCII CTLs (0x00-0x1F, 0x7F)."""
+    return bool(val) and all(0x20 <= ord(ch) <= 0xFF and ord(ch) != 0x7F for ch in val)
+
+
 def validate_remote_url(url: str) -> str:
-    """Validate an http/https remote MCP URL; fail closed on invalid schemes, hosts, or control chars."""
+    """Validate an http/https remote MCP URL; fail closed on invalid schemes, hosts, whitespace, CTLs, or userinfo."""
     if not isinstance(url, str) or not url:
         raise RemoteTransportError("Remote MCP URL must be a non-empty string.")
-    if any(ch in url for ch in ("\r", "\n", "\x00")):
-        raise RemoteTransportError("Remote MCP URL contains forbidden control characters.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise RemoteTransportError("Remote MCP URL contains forbidden whitespace or control characters.")
     try:
         parsed = urlsplit(url)
         port = parsed.port
@@ -98,6 +103,10 @@ def validate_remote_url(url: str) -> str:
         )
     if not parsed.hostname:
         raise RemoteTransportError("Remote MCP URL must include a hostname.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise RemoteTransportError(
+            f"Remote MCP URL must not contain embedded credentials: {sanitize_url(url)}"
+        )
     if port is not None and not (1 <= port <= 65535):
         raise RemoteTransportError("Remote MCP URL port is out of range.")
     return url
@@ -124,13 +133,11 @@ def assert_same_origin(base_url: str, candidate_url: str) -> str:
     if any(ch in candidate_url for ch in ("\r", "\n", "\x00")):
         raise RemoteTransportError("Remote endpoint URL contains forbidden control characters.")
     validate_remote_url(base_url)
-    resolved = urljoin(base_url, candidate_url.strip())
+    try:
+        resolved = urljoin(base_url, candidate_url.strip())
+    except ValueError as exc:
+        raise RemoteTransportError("Malformed remote endpoint URL.") from exc
     validate_remote_url(resolved)
-    parsed = urlsplit(resolved)
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise RemoteTransportError(
-            f"Rejected remote endpoint containing embedded credentials: {sanitize_url(resolved)}"
-        )
     if _origin_tuple(base_url) != _origin_tuple(resolved):
         raise RemoteTransportError(
             f"Rejected cross-origin remote endpoint: {sanitize_url(resolved)}"
@@ -145,6 +152,7 @@ def resolve_header_envs(
     """Resolve HEADER=ENV_VAR specs strictly from environment variables without ever leaking secret values."""
     env = os.environ if environ is None else environ
     resolved: dict[str, str] = {}
+    seen_lower: set[str] = set()
     for spec in specs:
         if "=" not in spec:
             raise RemoteTransportError("Invalid --header-env format (expected HEADER=ENV_VAR).")
@@ -153,9 +161,14 @@ def resolve_header_envs(
         env_var = env_var.strip()
         if not _HEADER_NAME_RE.match(header_name):
             raise RemoteTransportError("Invalid HTTP header name in --header-env.")
-        if header_name.lower() in _RESERVED_HEADERS:
+        hdr_low = header_name.lower()
+        if hdr_low in _RESERVED_HEADERS:
             raise RemoteTransportError(
                 f"Header '{header_name}' is reserved and cannot be set via --header-env."
+            )
+        if hdr_low in seen_lower:
+            raise RemoteTransportError(
+                f"Duplicate HTTP header '{header_name}' (case-insensitive) in --header-env."
             )
         if not _ENV_VAR_NAME_RE.match(env_var):
             raise RemoteTransportError(f"Invalid environment variable name '{env_var}' in --header-env.")
@@ -164,10 +177,11 @@ def resolve_header_envs(
                 f"Environment variable '{env_var}' required by --header-env for header '{header_name}' is not set or empty."
             )
         val = env[env_var]
-        if any(ch in val for ch in ("\r", "\n", "\x00")):
+        if not _is_safe_header_value(val):
             raise RemoteTransportError(
-                f"Value of environment variable '{env_var}' for header '{header_name}' contains forbidden control characters."
+                f"Value of environment variable '{env_var}' for header '{header_name}' contains forbidden control or non-latin-1 characters."
             )
+        seen_lower.add(hdr_low)
         resolved[header_name] = val
     return resolved
 
@@ -380,6 +394,14 @@ def _make_connection(
     return conn, target
 
 
+def _safe_call(loop: asyncio.AbstractEventLoop, fn: Any, *args: Any) -> None:
+    try:
+        loop.call_soon_threadsafe(fn, *args)
+    except RuntimeError:
+        # Event loop already closed during teardown.
+        pass
+
+
 def _describe_redirect(base_url: str, location: str | None) -> str:
     if not location:
         return (
@@ -389,7 +411,11 @@ def _describe_redirect(base_url: str, location: str | None) -> str:
     try:
         resolved = assert_same_origin(base_url, location)
     except RemoteTransportError:
-        safe_loc = sanitize_url(urljoin(base_url, location.strip()))
+        try:
+            joined = urljoin(base_url, location.strip())
+            safe_loc = sanitize_url(joined)
+        except ValueError:
+            safe_loc = "<malformed>"
         return (
             f"[TaintSeal] Refused cross-origin redirect from '{sanitize_url(base_url)}' "
             f"to '{safe_loc}'; credentials were NOT forwarded."
@@ -457,6 +483,7 @@ class MCPRemoteProxy:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._stop_event = threading.Event()
         self._init_lock = asyncio.Lock()
+        self._sse_start_lock = asyncio.Lock()
 
         self._active_mode: str = "sse" if transport == "sse" else "streamable-http"
         self._mcp_session_id: str | None = None
@@ -474,10 +501,12 @@ class MCPRemoteProxy:
         if content_type is not None:
             hdrs["Content-Type"] = content_type
         hdrs.update(self._headers)
-        if self._mcp_session_id:
-            hdrs["Mcp-Session-Id"] = self._mcp_session_id
-        if self._protocol_version:
-            hdrs["MCP-Protocol-Version"] = self._protocol_version
+        sid = self._mcp_session_id
+        if sid:
+            hdrs["Mcp-Session-Id"] = sid
+        pver = self._protocol_version
+        if pver:
+            hdrs["MCP-Protocol-Version"] = pver
         return hdrs
 
     def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]:
@@ -524,17 +553,23 @@ class MCPRemoteProxy:
     def _record_init_metadata(self, payload: Any, resp_headers: Mapping[str, str] | None = None) -> None:
         if resp_headers:
             sid = resp_headers.get("Mcp-Session-Id") or resp_headers.get("mcp-session-id")
-            if sid and not any(c in sid for c in ("\r", "\n", "\x00")):
-                self._mcp_session_id = sid.strip()
+            if sid is not None and _is_safe_header_value(sid):
+                sid_s = sid.strip(" ")
+                if sid_s:
+                    self._mcp_session_id = sid_s
             pver = resp_headers.get("MCP-Protocol-Version") or resp_headers.get("mcp-protocol-version")
-            if pver and not any(c in pver for c in ("\r", "\n", "\x00")):
-                self._protocol_version = pver.strip()
+            if pver is not None and _is_safe_header_value(pver):
+                pver_s = pver.strip(" ")
+                if pver_s:
+                    self._protocol_version = pver_s
         if isinstance(payload, dict):
             result = payload.get("result")
             if isinstance(result, dict) and isinstance(result.get("protocolVersion"), str):
-                pv = result["protocolVersion"].strip()
-                if pv and not any(c in pv for c in ("\r", "\n", "\x00")):
-                    self._protocol_version = pv
+                raw_pv = result["protocolVersion"]
+                if _is_safe_header_value(raw_pv):
+                    pv = raw_pv.strip(" ")
+                    if pv:
+                        self._protocol_version = pv
 
     async def _handle_sse_event_data(
         self,
@@ -542,26 +577,37 @@ class MCPRemoteProxy:
         host_stdout: Any,
         *,
         pending_req_id: Any = None,
-    ) -> None:
+    ) -> bool:
         if ev.event != "message":
-            return
+            return False
         data = ev.data.strip()
         if not data:
-            return
+            return False
         try:
             payload = json.loads(data)
         except json.JSONDecodeError:
             _log_stderr(f"Dropped malformed SSE JSON event from '{self.server_name}'.")
-            return
+            return False
         self._record_init_metadata(payload)
+        delivered = (
+            pending_req_id is not None
+            and isinstance(payload, dict)
+            and payload.get("id") == pending_req_id
+            and ("result" in payload or "error" in payload)
+        )
         await self._dispatch_actions(
             self._interceptor.handle_server_payload(payload, pending_req_id=pending_req_id),
             host_stdout,
             concurrent_server=True,
         )
+        return delivered
 
     async def _start_legacy_sse(self, host_stdout: Any) -> str | None:
         """Open Legacy HTTP+SSE GET stream and wait for same-origin event: endpoint."""
+        async with self._sse_start_lock:
+            return await self._start_legacy_sse_locked(host_stdout)
+
+    async def _start_legacy_sse_locked(self, host_stdout: Any) -> str | None:
         if self._sse_started and self._sse_post_url is not None:
             return None
         if self._sse_failed_reason is not None:
@@ -579,8 +625,9 @@ class MCPRemoteProxy:
 
             def _fail_ready(reason: str) -> None:
                 if not endpoint_resolved:
-                    loop.call_soon_threadsafe(
-                        lambda: None if ready_fut.done() else ready_fut.set_result(reason)
+                    _safe_call(
+                        loop,
+                        lambda: None if ready_fut.done() else ready_fut.set_result(reason),
                     )
 
             try:
@@ -602,7 +649,7 @@ class MCPRemoteProxy:
                     )
                     return
 
-                # Wait for event: endpoint with initial timeout; then switch to short poll interval.
+                # Wait for event: endpoint with initial timeout; then switch to blocking read.
                 while not self._stop_event.is_set():
                     chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
                     if not chunk:
@@ -627,11 +674,12 @@ class MCPRemoteProxy:
                                     pass
                                 with self._sse_sock_lock:
                                     self._sse_sock = active_sock
-                            loop.call_soon_threadsafe(
-                                lambda: None if ready_fut.done() else ready_fut.set_result(None)
+                            _safe_call(
+                                loop,
+                                lambda: None if ready_fut.done() else ready_fut.set_result(None),
                             )
                         elif endpoint_resolved:
-                            loop.call_soon_threadsafe(event_queue.put_nowait, ev)
+                            _safe_call(loop, event_queue.put_nowait, ev)
                     if endpoint_resolved:
                         break
 
@@ -646,17 +694,17 @@ class MCPRemoteProxy:
                     if not chunk:
                         break
                     for ev in parser.feed(chunk):
-                        loop.call_soon_threadsafe(event_queue.put_nowait, ev)
+                        _safe_call(loop, event_queue.put_nowait, ev)
 
                 if not self._stop_event.is_set():
                     for ev in parser.flush():
-                        loop.call_soon_threadsafe(event_queue.put_nowait, ev)
+                        _safe_call(loop, event_queue.put_nowait, ev)
             except FrameTooLargeError:
                 msg = f"[TaintSeal] Legacy SSE frame exceeded maximum of {_MAX_FRAME_BYTES} bytes."
                 if not endpoint_resolved:
                     _fail_ready(msg)
                 else:
-                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+                    _safe_call(loop, event_queue.put_nowait, RemoteTransportError(msg))
             except ssl.SSLCertVerificationError:
                 msg = (
                     f"[TaintSeal] TLS certificate verification failed for '{sanitize_url(self.url)}'."
@@ -664,19 +712,19 @@ class MCPRemoteProxy:
                 if not endpoint_resolved:
                     _fail_ready(msg)
                 else:
-                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+                    _safe_call(loop, event_queue.put_nowait, RemoteTransportError(msg))
             except RemoteTransportError as exc:
                 msg = f"[TaintSeal] {exc}"
                 if not endpoint_resolved:
                     _fail_ready(msg)
                 else:
-                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
-            except (OSError, http.client.HTTPException, TimeoutError) as exc:
+                    _safe_call(loop, event_queue.put_nowait, RemoteTransportError(msg))
+            except Exception as exc:
                 msg = f"[TaintSeal] Legacy SSE connection error on '{sanitize_url(self.url)}': {type(exc).__name__}."
                 if not endpoint_resolved:
                     _fail_ready(msg)
                 else:
-                    loop.call_soon_threadsafe(event_queue.put_nowait, RemoteTransportError(msg))
+                    _safe_call(loop, event_queue.put_nowait, RemoteTransportError(msg))
             finally:
                 with self._sse_sock_lock:
                     self._sse_sock = None
@@ -690,7 +738,7 @@ class MCPRemoteProxy:
                         conn.close()
                     except Exception:
                         pass
-                loop.call_soon_threadsafe(event_queue.put_nowait, _SENTINEL_STREAM_EOF)
+                _safe_call(loop, event_queue.put_nowait, _SENTINEL_STREAM_EOF)
 
         async def _consume_sse_events() -> None:
             while True:
@@ -728,6 +776,7 @@ class MCPRemoteProxy:
     ) -> Any:
         """Send one JSON-RPC POST and stream JSON or SSE responses back to the event loop."""
         req_id = msg.get("id")
+        expects_response = isinstance(msg.get("method"), str) and req_id is not None
         body_bytes = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[Any] = asyncio.Queue()
@@ -747,33 +796,36 @@ class MCPRemoteProxy:
                 resp_hdrs = {k: v for k, v in resp.getheaders()}
 
                 if 300 <= status < 400:
-                    loop.call_soon_threadsafe(
+                    _safe_call(
+                        loop,
                         q.put_nowait,
                         ("error", _describe_redirect(target_url, resp.getheader("Location"))),
                     )
                     return
 
                 if status in (401, 403):
-                    loop.call_soon_threadsafe(
+                    _safe_call(
+                        loop,
                         q.put_nowait,
                         ("error", _format_auth_error(status, target_url, resp.getheader("WWW-Authenticate"))),
                     )
                     return
 
                 if allow_auto_fallback and status in (405, 404, 400):
-                    loop.call_soon_threadsafe(q.put_nowait, ("fallback", None))
+                    _safe_call(loop, q.put_nowait, ("fallback", None))
                     return
 
                 if status == 404 and self._mcp_session_id:
-                    loop.call_soon_threadsafe(q.put_nowait, ("session_expired", None))
+                    _safe_call(loop, q.put_nowait, ("session_expired", None))
                     return
 
                 if status in (202, 204):
-                    loop.call_soon_threadsafe(q.put_nowait, ("headers", resp_hdrs))
+                    _safe_call(loop, q.put_nowait, ("headers", resp_hdrs))
                     return
 
                 if not (200 <= status < 300):
-                    loop.call_soon_threadsafe(
+                    _safe_call(
+                        loop,
                         q.put_nowait,
                         (
                             "error",
@@ -782,7 +834,7 @@ class MCPRemoteProxy:
                     )
                     return
 
-                loop.call_soon_threadsafe(q.put_nowait, ("headers", resp_hdrs))
+                _safe_call(loop, q.put_nowait, ("headers", resp_hdrs))
                 ctype = (resp.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if ctype == "text/event-stream":
                     parser = SSEParser(max_event_bytes=_MAX_FRAME_BYTES)
@@ -791,9 +843,9 @@ class MCPRemoteProxy:
                         if not chunk:
                             break
                         for ev in parser.feed(chunk):
-                            loop.call_soon_threadsafe(q.put_nowait, ("sse", ev))
+                            _safe_call(loop, q.put_nowait, ("sse", ev))
                     for ev in parser.flush():
-                        loop.call_soon_threadsafe(q.put_nowait, ("sse", ev))
+                        _safe_call(loop, q.put_nowait, ("sse", ev))
                     return
 
                 raw = _read_bounded(resp, max_bytes=_MAX_FRAME_BYTES)
@@ -802,7 +854,8 @@ class MCPRemoteProxy:
                 try:
                     payload = json.loads(raw.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
-                    loop.call_soon_threadsafe(
+                    _safe_call(
+                        loop,
                         q.put_nowait,
                         (
                             "error",
@@ -810,9 +863,10 @@ class MCPRemoteProxy:
                         ),
                     )
                     return
-                loop.call_soon_threadsafe(q.put_nowait, ("json", payload))
+                _safe_call(loop, q.put_nowait, ("json", payload))
             except FrameTooLargeError:
-                loop.call_soon_threadsafe(
+                _safe_call(
+                    loop,
                     q.put_nowait,
                     (
                         "error",
@@ -820,7 +874,8 @@ class MCPRemoteProxy:
                     ),
                 )
             except ssl.SSLCertVerificationError:
-                loop.call_soon_threadsafe(
+                _safe_call(
+                    loop,
                     q.put_nowait,
                     (
                         "error",
@@ -828,9 +883,10 @@ class MCPRemoteProxy:
                     ),
                 )
             except RemoteTransportError as exc:
-                loop.call_soon_threadsafe(q.put_nowait, ("error", f"[TaintSeal] {exc}"))
-            except (OSError, http.client.HTTPException, TimeoutError) as exc:
-                loop.call_soon_threadsafe(
+                _safe_call(loop, q.put_nowait, ("error", f"[TaintSeal] {exc}"))
+            except Exception as exc:
+                _safe_call(
+                    loop,
                     q.put_nowait,
                     (
                         "error",
@@ -848,13 +904,29 @@ class MCPRemoteProxy:
                         conn.close()
                     except Exception:
                         pass
-                loop.call_soon_threadsafe(q.put_nowait, ("done", None))
+                _safe_call(loop, q.put_nowait, ("done", None))
 
         threading.Thread(target=_worker, daemon=True).start()
 
+        response_delivered = False
+        error_emitted = False
         while True:
             kind, value = await q.get()
             if kind == "done":
+                if (
+                    self._active_mode == "streamable-http"
+                    and expects_response
+                    and not response_delivered
+                    and not error_emitted
+                ):
+                    await self._dispatch_actions(
+                        self._interceptor.fail_pending_request(
+                            req_id,
+                            -32001,
+                            f"[TaintSeal] Remote MCP server '{sanitize_url(target_url)}' ended request without a matching JSON-RPC response.",
+                        ),
+                        host_stdout,
+                    )
                 return None
             if kind == "fallback":
                 return _SENTINEL_FALLBACK_SSE
@@ -862,6 +934,7 @@ class MCPRemoteProxy:
                 self._record_init_metadata(None, value)
                 continue
             if kind == "session_expired":
+                error_emitted = True
                 self._mcp_session_id = None
                 await self._dispatch_actions(
                     self._interceptor.fail_pending_request(
@@ -873,16 +946,25 @@ class MCPRemoteProxy:
                 )
                 continue
             if kind == "error":
+                error_emitted = True
                 await self._dispatch_actions(
                     self._interceptor.fail_pending_request(req_id, -32001, str(value)),
                     host_stdout,
                 )
                 continue
             if kind == "sse":
-                await self._handle_sse_event_data(value, host_stdout, pending_req_id=req_id)
+                if await self._handle_sse_event_data(value, host_stdout, pending_req_id=req_id):
+                    response_delivered = True
                 continue
             if kind == "json":
                 self._record_init_metadata(value)
+                if (
+                    req_id is not None
+                    and isinstance(value, dict)
+                    and value.get("id") == req_id
+                    and ("result" in value or "error" in value)
+                ):
+                    response_delivered = True
                 await self._dispatch_actions(
                     self._interceptor.handle_server_payload(value, pending_req_id=req_id),
                     host_stdout,

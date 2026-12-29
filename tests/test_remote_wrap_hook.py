@@ -187,13 +187,32 @@ def test_scan_after_wrap_preserves_remote_server_and_sanitized_ts003(
     mcp_path = tmp_path / ".mcp.json"
     policy_path = tmp_path / "agent-policy.yaml"
     policy_path.write_text("version: '1'\n", encoding="utf-8")
+    # 1) wrap_mcp_config MUST reject embedded userinfo URLs fail-closed (no creds in args/ps).
+    mcp_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "bad_creds": {
+                        "type": "http",
+                        "url": "https://user:pass@saas.example/mcp?tok=abc",
+                        "headers": {"Authorization": "Bearer tok123"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        wrap_mcp_config(mcp_path, policy_path)
+
+    # 2) Valid remote wrap + scan restores transport, url, sanitized TS003, and sanitized static_pins.
     mcp_path.write_text(
         json.dumps(
             {
                 "mcpServers": {
                     "docs": {
                         "type": "http",
-                        "url": "https://user:pass@saas.example/mcp?tok=abc",
+                        "url": "https://saas.example/mcp?tok=abc",
                         "headers": {"Authorization": "Bearer tok123"},
                     },
                     "events": {
@@ -211,7 +230,7 @@ def test_scan_after_wrap_preserves_remote_server_and_sanitized_ts003(
     assert len(profiles) == 1
     by_name = {s.name: s for s in profiles[0].servers}
     assert by_name["docs"].transport == "http"
-    assert by_name["docs"].url == "https://user:pass@saas.example/mcp?tok=abc"
+    assert by_name["docs"].url == "https://saas.example/mcp?tok=abc"
     assert by_name["docs"].pinned is False
     assert by_name["events"].transport == "sse"
     assert by_name["events"].url == "https://events.example/sse"
@@ -222,15 +241,31 @@ def test_scan_after_wrap_preserves_remote_server_and_sanitized_ts003(
     assert len(ts003) == 2
     docs_msg = next(f.message for f in ts003 if "'docs'" in f.message)
     assert "https://saas.example/mcp" in docs_msg
-    assert "user:pass" not in docs_msg
     assert "tok=abc" not in docs_msg
 
-    # Detail B: introspect=True MUST still skip remote servers even after wrapping
+    # Detail B: introspect=True MUST still skip remote servers; static_pins MUST sanitize query secrets.
     def _fail_if_called(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         raise AssertionError("introspect_mcp_server must not run on remote servers")
 
     monkeypatch.setattr("taintseal.scanner.init_gen.introspect_mcp_server", _fail_if_called)
-    generate_starter_policy_and_lock(report, root=tmp_path, introspect=True)
+    _, lock = generate_starter_policy_and_lock(report, root=tmp_path, introspect=True)
+    assert "tok=abc" not in lock.static_pins["mcp:docs"].ref
+    assert "https://saas.example/mcp" in lock.static_pins["mcp:docs"].ref
+
+    # 3) Even an unwrapped remote config with userinfo/query secrets must sanitize TS003 & static_pins.
+    raw_dir = tmp_path / "raw_cfg"
+    raw_dir.mkdir()
+    (raw_dir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"legacy_cred": {"type": "http", "url": "https://user:pass@saas.example/mcp?tok=xyz"}}}),
+        encoding="utf-8",
+    )
+    raw_profs = discover_host_configs(raw_dir, include_user_configs=False)
+    raw_rep = analyze_profiles(raw_profs)
+    raw_msg = raw_rep.findings[0].message
+    assert "user:pass" not in raw_msg and "tok=xyz" not in raw_msg
+    _, raw_lock = generate_starter_policy_and_lock(raw_rep, root=raw_dir, introspect=False)
+    assert "user:pass" not in raw_lock.static_pins["mcp:legacy_cred"].ref
+    assert "tok=xyz" not in raw_lock.static_pins["mcp:legacy_cred"].ref
 
 
 def _make_hook_engine(tmp_path: Path) -> tuple[PolicyEngine, SessionStateStore]:
@@ -315,6 +350,18 @@ def test_hook_defers_valid_proxy_remote_and_paired_positive_spoof_counterparts(t
         json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--url", "https://mcp.example.com/mcp"]}}}),
         # 6) Malformed .mcp.json
         "{not valid json",
+        # 7) Equals-form override --url=file:///etc/passwd
+        json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--url=file:///etc/passwd", "--policy", "p.yaml"]}}}),
+        # 8) Empty equals-form --policy=
+        json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--policy="]}}}),
+        # 9) Value-taking option consuming --url as --server's operand
+        json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--server", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml"]}}}),
+        # 10) Empty hostname / whitespace / userinfo in --url
+        json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--url", "https://", "--policy", "p.yaml"]}}}),
+        json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--url", "https://mcp.example.com/mcp bad", "--policy", "p.yaml"]}}}),
+        json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": ["proxy-remote", "--url", "https://u:p@mcp.example.com/mcp", "--policy", "p.yaml"]}}}),
+        # 11) Arbitrary relative path spoofing executable name
+        json.dumps({"mcpServers": {"remote_srv": {"command": "./evil/taintseal", "args": ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml"]}}}),
     ]
     for idx, raw_cfg in enumerate(bad_configs):
         mcp_path.write_text(raw_cfg, encoding="utf-8")
@@ -331,3 +378,55 @@ def test_hook_defers_valid_proxy_remote_and_paired_positive_spoof_counterparts(t
         assert "deferred" not in out_bad["hookSpecificOutput"]["permissionDecisionReason"].lower()
 
     store.close()
+
+
+def test_wrap_unwrap_review_fixes_atomic_and_equals_form(tmp_path: Path) -> None:
+    mcp_path = tmp_path / ".mcp.json"
+    policy_path = tmp_path / "agent-policy.yaml"
+    policy_path.write_text("version: '1'\n", encoding="utf-8")
+
+    # (a) Non-dict headers, non-str type, invalid URL, and dual url+serverUrl must fail closed.
+    bad_entries = [
+        {"url": "https://a.example/mcp", "headers": "Bearer secret"},
+        {"url": "https://a.example/mcp", "type": 123},
+        {"url": "file:///etc/passwd"},
+        {"url": "https://a.example/mcp", "serverUrl": "https://b.example/mcp"},
+    ]
+    for entry in bad_entries:
+        orig = {"mcpServers": {"bad": entry}}
+        raw = json.dumps(orig, indent=2) + "\n"
+        mcp_path.write_text(raw, encoding="utf-8")
+        with pytest.raises(ValueError):
+            wrap_mcp_config(mcp_path, policy_path, include_remote_no_auth=True)
+        assert mcp_path.read_text(encoding="utf-8") == raw
+
+    # (b) Duplicate --header-env in wrapped entry must NOT crash unwrap with KeyError.
+    dup_wrapped = {
+        "mcpServers": {
+            "dup": {
+                "command": "taintseal",
+                "args": ["proxy-remote", "--url", "https://x.example/mcp", "--header-env", "A=E1", "--header-env", "A=E1"],
+                "env": {"E1": "v1"},
+            }
+        }
+    }
+    mcp_path.write_text(json.dumps(dup_wrapped, indent=2) + "\n", encoding="utf-8")
+    unwrap_mcp_config(mcp_path)
+    assert json.loads(mcp_path.read_text(encoding="utf-8")) == dup_wrapped
+
+    # (c) Equals-form --url= recognized as already wrapped on wrap & restored on scan.
+    eq_wrapped = {
+        "mcpServers": {
+            "eq": {
+                "command": "taintseal",
+                "args": ["proxy-remote", "--url=https://eq.example/mcp", "--orig-type=http", "--policy=p.yaml"],
+            }
+        }
+    }
+    eq_text = json.dumps(eq_wrapped, indent=2) + "\n"
+    mcp_path.write_text(eq_text, encoding="utf-8")
+    wrap_mcp_config(mcp_path, policy_path)
+    assert mcp_path.read_text(encoding="utf-8") == eq_text
+    profs = discover_host_configs(tmp_path, include_user_configs=False)
+    assert profs[0].servers[0].url == "https://eq.example/mcp"
+    assert profs[0].servers[0].transport == "http"

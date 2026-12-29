@@ -1019,3 +1019,118 @@ async def test_cross_process_remote_fetch_and_local_stdio_trigger_r2_and_r3_valu
         if artifact.exists():
             assert demo_secret.encode("utf-8") not in artifact.read_bytes()
 
+
+def test_review_fixes_url_headers_ctl_nonlatin1_case_dup_and_bad_ipv6() -> None:
+    from taintseal.remote_proxy import _describe_redirect
+
+    # Finding #4: validate_remote_url rejects whitespace and embedded userinfo.
+    for bad_url in (
+        " https://example.com/mcp",
+        "https://example.com/a b",
+        "https://example.com/a\tb",
+        "https://user:pass@example.com/mcp",
+        "https://onlyuser@example.com/mcp",
+    ):
+        with pytest.raises(RemoteTransportError):
+            validate_remote_url(bad_url)
+
+    # Finding #2 & #9: resolve_header_envs rejects CTLs, non-latin-1, and case-duplicate header names.
+    with pytest.raises(RemoteTransportError) as exc_nonlatin:
+        resolve_header_envs(["Authorization=NL"], environ={"NL": "Bearer tok-\u2028secret-xyz"})
+    assert "secret-xyz" not in str(exc_nonlatin.value)
+
+    with pytest.raises(RemoteTransportError) as exc_ctl:
+        resolve_header_envs(["Authorization=CTL"], environ={"CTL": "Bearer tok-\x7fsecret-xyz"})
+    assert "secret-xyz" not in str(exc_ctl.value)
+
+    with pytest.raises(RemoteTransportError):
+        resolve_header_envs(
+            ["Authorization=A", "authorization=B"],
+            environ={"A": "Bearer one", "B": "Bearer two"},
+        )
+
+    # Finding #3: malformed IPv6 in urljoin must not raise uncaught ValueError.
+    with pytest.raises(RemoteTransportError):
+        assert_same_origin("https://mcp.example.com/sse", "http://[bad")
+    msg = _describe_redirect("https://mcp.example.com/mcp", "http://[bad")
+    assert "redirect" in msg.lower()
+
+
+@pytest.mark.asyncio
+async def test_review_fixes_streamable_missing_response_and_bad_session_metadata(tmp_path: Path) -> None:
+    from taintseal.remote_proxy import MCPRemoteProxy
+
+    class BrokenStreamableHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            mid = body.get("id")
+            if body.get("method") == "initialize":
+                # Emit non-latin-1 Mcp-Session-Id & protocolVersion with CTL; proxy must ignore unsafe metadata.
+                raw = json.dumps(
+                    {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025\x7f", "capabilities": {}}}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "bad\x7fsid")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/empty202":
+                self.send_response(202)
+                self.end_headers()
+                return
+            raw = json.dumps({"jsonrpc": "2.0", "id": "wrong-id", "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, base_url = _start_server(BrokenStreamableHandler)
+    engine, store, _, _ = _build_remote_engine(tmp_path, allow_unpinned=True)
+    try:
+        # 202 for a request with non-null id must fail pending instead of hanging/leaking.
+        p1 = MCPRemoteProxy("fetch", f"{base_url}/empty202", engine, "ide:claude-code", "miss-202", transport="streamable-http", timeout=2.0)
+        io1 = _PipePair()
+        t1 = asyncio.create_task(p1.run(io1.reader, io1))
+        await io1.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await io1.recv_json(timeout=2.0)
+        assert p1._mcp_session_id is None
+        assert p1._protocol_version is None
+        p1._record_init_metadata(None, {"Mcp-Session-Id": "bad\u2028sid", "MCP-Protocol-Version": "2025\u2028"})
+        assert p1._mcp_session_id is None
+        assert p1._protocol_version is None
+        await io1.send_json({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+        r2 = await io1.recv_json(timeout=2.0)
+        assert r2["id"] == 2 and "error" in r2
+        io1.close()
+        await asyncio.wait_for(t1, timeout=2.0)
+
+        # Mismatched id JSON response must also fail pending id=3 cleanly.
+        p2 = MCPRemoteProxy("fetch", f"{base_url}/mismatch", engine, "ide:claude-code", "miss-id", transport="streamable-http", timeout=2.0)
+        io2 = _PipePair()
+        t2 = asyncio.create_task(p2.run(io2.reader, io2))
+        await io2.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await io2.recv_json(timeout=2.0)
+        await io2.send_json({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}})
+        # Proxy may forward the unrelated response before emitting -32001 for missing id=3.
+        r3 = None
+        for _ in range(3):
+            cand = await io2.recv_json(timeout=2.0)
+            if cand.get("id") == 3:
+                r3 = cand
+                break
+        assert r3 is not None and "error" in r3
+        io2.close()
+        await asyncio.wait_for(t2, timeout=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+
+

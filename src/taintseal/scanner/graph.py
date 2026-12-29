@@ -143,8 +143,9 @@ def extract_static_pins(root: Path, profiles: list[DiscoveredProfile]) -> dict[s
 
     for prof in profiles:
         for srv in prof.servers:
-            ref = " ".join(srv.command)
-            digest = hashlib.sha256(canonical_json_bytes({"command": srv.command, "name": srv.name})).hexdigest()
+            safe_cmd = [srv.transport, sanitize_url(srv.url)] if (srv.transport != "stdio" and srv.url) else srv.command
+            ref = " ".join(safe_cmd)
+            digest = hashlib.sha256(canonical_json_bytes({"command": safe_cmd, "name": srv.name})).hexdigest()
             key = f"mcp:{prof.name}:{srv.name}" if srv_name_counts.get(srv.name, 0) > 1 else f"mcp:{srv.name}"
             pins[key] = StaticPin(
                 kind="mcp_server",
