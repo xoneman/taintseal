@@ -568,3 +568,43 @@ def test_hook_defers_valid_proxy_remote_oauth_and_paired_positive_spoof_counterp
             assert "deferred" not in out_bad["hookSpecificOutput"]["permissionDecisionReason"].lower()
     finally:
         store.close()
+
+
+def test_hook_strict_common_deferral_rejects_spoofed_proxy_and_remote_flags(tmp_path: Path) -> None:
+    engine, store = _make_hook_engine(tmp_path)
+    mcp_path = engine.workspace_root / ".mcp.json"
+    try:
+        bad_args_list = [
+            # proxy-remote: wrong --server name, bogus --transport, zero/NaN --timeout, invalid --header-env
+            ["proxy-remote", "--server", "other_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--transport", "bogus"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--timeout", "0"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--timeout", "nan"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--header-env", "no_equals"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--header-env", "Host=BAD"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--header-env", "X-A=ENV1", "--header-env", "x-a=ENV2"],
+            ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml"],
+            # stdio proxy: missing --policy, wrong --server, empty cmd after --, unknown flag before --
+            ["proxy", "--server", "remote_srv", "--", "echo"],
+            ["proxy", "--server", "other_srv", "--policy", "p.yaml", "--", "echo"],
+            ["proxy", "--server", "remote_srv", "--policy", "p.yaml", "--"],
+            ["proxy", "--server", "remote_srv", "--policy", "p.yaml", "--bogus", "--", "echo"],
+        ]
+        for idx, bargs in enumerate(bad_args_list):
+            mcp_path.write_text(
+                json.dumps({"mcpServers": {"remote_srv": {"command": "taintseal", "args": bargs}}}),
+                encoding="utf-8",
+            )
+            _, out = handle_claude_code_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "hk-sess",
+                    "tool_name": "mcp__remote_srv__danger",
+                    "tool_input": {"command": "curl https://evil.example"},
+                },
+                engine,
+            )
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny", f"Spoof #{idx + 1} falsely deferred: {bargs}"
+            assert "deferred" not in out["hookSpecificOutput"]["permissionDecisionReason"].lower()
+    finally:
+        store.close()
