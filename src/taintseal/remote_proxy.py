@@ -14,8 +14,11 @@ import ssl
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
+
+if TYPE_CHECKING:
+    from taintseal.oauth import OAuthTokenStore
 
 from taintseal.engine import PolicyEngine
 from taintseal.proxy import (
@@ -358,6 +361,7 @@ def _read_bounded(
 
 
 _VALID_TRANSPORTS = frozenset({"auto", "streamable-http", "sse"})
+_VALID_AUTH_MODES = frozenset({"auto", "oauth", "none"})
 _SENTINEL_FALLBACK_SSE = object()
 _SENTINEL_STREAM_EOF = object()
 
@@ -438,8 +442,8 @@ def _format_auth_error(status: int, url: str, www_auth: str | None) -> str:
     if meta.get("resource_metadata"):
         parts.append(f"OAuth resource_metadata={meta['resource_metadata']}.")
     parts.append(
-        "Configure static credentials via --header-env HEADER=ENV_VAR "
-        "(OAuth 2.1 PKCE support arrives in V1.4b)."
+        f"Run 'taintseal auth login --url {sanitize_url(url)}' for OAuth 2.1 "
+        "or configure static credentials via --header-env HEADER=ENV_VAR."
     )
     return " ".join(parts)
 
@@ -459,14 +463,46 @@ class MCPRemoteProxy:
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
         ssl_context: ssl.SSLContext | None = None,
+        auth_mode: str = "auto",
+        token_store: OAuthTokenStore | None = None,
     ) -> None:
         if transport not in _VALID_TRANSPORTS:
             raise RemoteTransportError(
                 f"Invalid transport '{transport}' (expected one of: auto, streamable-http, sse)."
             )
+        if auth_mode not in _VALID_AUTH_MODES:
+            raise RemoteTransportError(
+                f"Invalid auth mode '{auth_mode}' (expected one of: auto, oauth, none)."
+            )
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise RemoteTransportError("Timeout must be a finite positive number.")
         validate_remote_url(url)
+
+        self._headers = dict(headers) if headers else {}
+        self._has_static_auth = any(k.lower() == "authorization" for k in self._headers)
+        if auth_mode == "oauth" and self._has_static_auth:
+            raise RemoteTransportError("Cannot combine --auth oauth with static Authorization header.")
+        if auth_mode == "oauth" and token_store is None:
+            raise RemoteTransportError("OAuth token store is required when auth_mode='oauth'.")
+
+        from taintseal.oauth import (
+            OAuthError,
+            canonicalize_resource_url,
+            is_loopback_host,
+            validate_oauth_endpoint_url,
+        )
+
+        canonical_res = canonicalize_resource_url(url)
+        if auth_mode == "oauth":
+            target_lb = is_loopback_host(urlsplit(canonical_res).hostname or "")
+            try:
+                validate_oauth_endpoint_url(
+                    canonical_res,
+                    allow_http_loopback=target_lb,
+                    allow_loopback_host=target_lb,
+                )
+            except OAuthError as exc:
+                raise RemoteTransportError(str(exc)) from exc
 
         self.server_name = server_name
         self.url = url
@@ -474,8 +510,12 @@ class MCPRemoteProxy:
         self.profile = profile
         self.session_key = session_key
         self.transport = transport
+        self.auth_mode = auth_mode
         self.timeout = float(timeout)
-        self._headers = dict(headers) if headers else {}
+        self._token_store = token_store
+        self._canonical_resource = canonical_res
+        self._oauth_lock = threading.Lock()
+        self._oauth_token: str | None = None
         self._ssl_context = ssl_context if ssl_context is not None else ssl.create_default_context()
 
         self._interceptor = MCPMessageInterceptor(server_name, engine, profile, session_key)
@@ -495,12 +535,95 @@ class MCPRemoteProxy:
         self._sse_sock: socket.socket | None = None
         self._sse_sock_lock = threading.Lock()
 
-    def _request_headers(self, *, accept: str, content_type: str | None = None) -> dict[str, str]:
+    def _ensure_oauth_token_sync(
+        self,
+        *,
+        force_refresh: bool = False,
+        failed_token: str | None = None,
+    ) -> str | None:
+        """Load cached OAuth token and perform at most one coalesced silent refresh (never opens browser)."""
+        if self.auth_mode == "none" or self._has_static_auth or self._token_store is None:
+            return None
+        from taintseal.oauth import (
+            OAuthError,
+            OAuthRequiredError,
+            OAuthStoreError,
+            is_loopback_host,
+            refresh_oauth_token,
+            validate_oauth_endpoint_url,
+        )
+
+        safe_url = sanitize_url(self.url)
+        with self._oauth_lock:
+            try:
+                rec = self._token_store.get(self._canonical_resource)
+            except OAuthStoreError as exc:
+                self._oauth_token = None
+                raise OAuthRequiredError(
+                    f"[TaintSeal] OAuth token store error for '{safe_url}': {exc} "
+                    f"Run: taintseal auth login --url {safe_url}"
+                ) from exc
+            if rec is None:
+                self._oauth_token = None
+                if self.auth_mode == "oauth":
+                    raise OAuthRequiredError(
+                        f"[TaintSeal] OAuth authentication required for '{safe_url}'. "
+                        f"Run: taintseal auth login --url {safe_url}"
+                    )
+                return None
+            target_lb = is_loopback_host(urlsplit(self._canonical_resource).hostname or "")
+            try:
+                validate_oauth_endpoint_url(
+                    self._canonical_resource,
+                    allow_http_loopback=target_lb,
+                    allow_loopback_host=target_lb,
+                )
+            except OAuthError as exc:
+                self._oauth_token = None
+                raise OAuthRequiredError(
+                    f"[TaintSeal] Refusing to send OAuth Bearer token over insecure URL '{safe_url}': {exc}"
+                ) from exc
+            if (
+                force_refresh
+                and failed_token is not None
+                and rec.access_token != failed_token
+                and not rec.is_expired(skew_seconds=0.0)
+            ):
+                self._oauth_token = rec.access_token
+                return rec.access_token
+            if force_refresh or rec.is_expired(skew_seconds=60.0):
+                try:
+                    rec = refresh_oauth_token(
+                        rec,
+                        self._token_store,
+                        timeout=self.timeout,
+                        ssl_context=self._ssl_context,
+                    )
+                except OAuthError as exc:
+                    self._oauth_token = None
+                    raise OAuthRequiredError(
+                        f"[TaintSeal] OAuth token refresh failed for '{safe_url}' ({exc}). "
+                        f"Run: taintseal auth login --url {safe_url}"
+                    ) from exc
+            self._oauth_token = rec.access_token
+            return rec.access_token
+
+    def _request_headers(
+        self,
+        *,
+        accept: str,
+        content_type: str | None = None,
+        bearer_token: str | None = None,
+    ) -> dict[str, str]:
         """Build outbound headers (single hook point for V1.4b OAuth 2.1 token injection)."""
         hdrs: dict[str, str] = {"Accept": accept}
         if content_type is not None:
             hdrs["Content-Type"] = content_type
         hdrs.update(self._headers)
+        if not self._has_static_auth:
+            tok = bearer_token if bearer_token is not None else self._oauth_token
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
         sid = self._mcp_session_id
         if sid:
             hdrs["Mcp-Session-Id"] = sid
@@ -631,23 +754,51 @@ class MCPRemoteProxy:
                     )
 
             try:
-                conn, target = _make_connection(self.url, self.timeout, self._ssl_context)
-                hdrs = self._request_headers(accept="text/event-stream")
-                conn.request("GET", target, headers=hdrs)
-                resp = conn.getresponse()
-                status = resp.status
-                if 300 <= status < 400:
-                    loc = resp.getheader("Location")
-                    _fail_ready(_describe_redirect(self.url, loc))
+                from taintseal.oauth import OAuthRequiredError
+
+                try:
+                    bearer = self._ensure_oauth_token_sync(force_refresh=False)
+                except OAuthRequiredError as exc:
+                    _fail_ready(str(exc))
                     return
-                if status in (401, 403):
-                    _fail_ready(_format_auth_error(status, self.url, resp.getheader("WWW-Authenticate")))
-                    return
-                if status != 200:
-                    _fail_ready(
-                        f"[TaintSeal] Legacy SSE endpoint '{sanitize_url(self.url)}' returned HTTP {status}."
-                    )
-                    return
+
+                for attempt in range(2):
+                    conn, target = _make_connection(self.url, self.timeout, self._ssl_context)
+                    hdrs = self._request_headers(accept="text/event-stream", bearer_token=bearer)
+                    conn.request("GET", target, headers=hdrs)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    if 300 <= status < 400:
+                        loc = resp.getheader("Location")
+                        _fail_ready(_describe_redirect(self.url, loc))
+                        return
+                    if status == 401 and bearer is not None and attempt == 0:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        resp = None
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                        try:
+                            bearer = self._ensure_oauth_token_sync(force_refresh=True, failed_token=bearer)
+                        except OAuthRequiredError as exc:
+                            _fail_ready(str(exc))
+                            return
+                        continue
+                    if status in (401, 403):
+                        _fail_ready(_format_auth_error(status, self.url, resp.getheader("WWW-Authenticate")))
+                        return
+                    if status != 200:
+                        _fail_ready(
+                            f"[TaintSeal] Legacy SSE endpoint '{sanitize_url(self.url)}' returned HTTP {status}."
+                        )
+                        return
+                    break
+                assert resp is not None and conn is not None
 
                 # Wait for event: endpoint with initial timeout; then switch to blocking read.
                 while not self._stop_event.is_set():
@@ -785,31 +936,63 @@ class MCPRemoteProxy:
             conn: http.client.HTTPConnection | None = None
             resp: http.client.HTTPResponse | None = None
             try:
-                conn, target = _make_connection(target_url, self.timeout, self._ssl_context)
-                hdrs = self._request_headers(
-                    accept="application/json, text/event-stream",
-                    content_type="application/json",
-                )
-                conn.request("POST", target, body=body_bytes, headers=hdrs)
-                resp = conn.getresponse()
-                status = resp.status
-                resp_hdrs = {k: v for k, v in resp.getheaders()}
+                from taintseal.oauth import OAuthRequiredError
 
-                if 300 <= status < 400:
-                    _safe_call(
-                        loop,
-                        q.put_nowait,
-                        ("error", _describe_redirect(target_url, resp.getheader("Location"))),
-                    )
+                try:
+                    bearer = self._ensure_oauth_token_sync(force_refresh=False)
+                except OAuthRequiredError as exc:
+                    _safe_call(loop, q.put_nowait, ("error", str(exc)))
                     return
 
-                if status in (401, 403):
-                    _safe_call(
-                        loop,
-                        q.put_nowait,
-                        ("error", _format_auth_error(status, target_url, resp.getheader("WWW-Authenticate"))),
+                resp_hdrs: dict[str, str] = {}
+                status = 0
+                for attempt in range(2):
+                    conn, target = _make_connection(target_url, self.timeout, self._ssl_context)
+                    hdrs = self._request_headers(
+                        accept="application/json, text/event-stream",
+                        content_type="application/json",
+                        bearer_token=bearer,
                     )
-                    return
+                    conn.request("POST", target, body=body_bytes, headers=hdrs)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    resp_hdrs = {k: v for k, v in resp.getheaders()}
+
+                    if 300 <= status < 400:
+                        _safe_call(
+                            loop,
+                            q.put_nowait,
+                            ("error", _describe_redirect(target_url, resp.getheader("Location"))),
+                        )
+                        return
+
+                    if status == 401 and bearer is not None and attempt == 0:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        resp = None
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                        try:
+                            bearer = self._ensure_oauth_token_sync(force_refresh=True, failed_token=bearer)
+                        except OAuthRequiredError as exc:
+                            _safe_call(loop, q.put_nowait, ("error", str(exc)))
+                            return
+                        continue
+
+                    if status in (401, 403):
+                        _safe_call(
+                            loop,
+                            q.put_nowait,
+                            ("error", _format_auth_error(status, target_url, resp.getheader("WWW-Authenticate"))),
+                        )
+                        return
+                    break
+                assert resp is not None and conn is not None
 
                 if allow_auto_fallback and status in (405, 404, 400):
                     _safe_call(loop, q.put_nowait, ("fallback", None))

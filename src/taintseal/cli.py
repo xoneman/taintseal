@@ -20,12 +20,23 @@ from taintseal.audit import AuditLogger, compute_args_digest, verify_audit_log
 from taintseal.engine import PolicyEngine
 from taintseal.hooks.claude_code import run_claude_code_hook_stdio
 from taintseal.models import AuditEntry, DecisionAction
+from taintseal.oauth import (
+    OAuthError,
+    OAuthStoreError,
+    OAuthTokenStore,
+    canonicalize_resource_url,
+    is_loopback_host,
+    validate_oauth_endpoint_url,
+)
 from taintseal.policy import dump_policy_yaml, load_lockfile, load_policy, save_lockfile
 from taintseal.proxy import MCPStdioProxy
 from taintseal.remote_proxy import (
     MCPRemoteProxy,
     RemoteTransportError,
+    _ENV_VAR_NAME_RE,
+    _is_safe_header_value,
     resolve_header_envs,
+    sanitize_url,
     validate_remote_url,
 )
 from taintseal.scanner import (
@@ -50,9 +61,11 @@ app = typer.Typer(name="taintseal", help="Deterministic Information-Flow Control
 hook_app = typer.Typer(help="Host-native hook adapters.")
 session_app = typer.Typer(help="Inspect and reset cross-process session taint states.")
 audit_app = typer.Typer(help="Inspect and verify SHA-256 hash-chained audit logs.")
+auth_app = typer.Typer(help="Authenticate with OAuth 2.1 remote MCP servers.")
 app.add_typer(hook_app, name="hook")
 app.add_typer(session_app, name="session")
 app.add_typer(audit_app, name="audit")
+app.add_typer(auth_app, name="auth")
 
 console = Console()
 _SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -201,6 +214,16 @@ def cmd_wrap(
         "--include-remote-no-auth",
         help="Also wrap remote HTTP/SSE MCP servers without static headers (may override host native OAuth).",
     ),
+    include_remote_oauth: bool = typer.Option(
+        False,
+        "--include-remote-oauth",
+        help="Wrap headerless remote HTTP/SSE MCP servers with 'proxy-remote --auth oauth'.",
+    ),
+    token_store: Optional[Path] = typer.Option(
+        None,
+        "--token-store",
+        help="Custom OAuth token store path (read-only check for auto-wrapping logged-in remotes).",
+    ),
 ) -> None:
     """Idempotently wrap MCP configs and/or install Claude Code native hooks."""
     if mcp is None and claude_code is None:
@@ -211,20 +234,27 @@ def cmd_wrap(
             typer.echo(f"Error: MCP config file not found: {mcp}", err=True)
             raise typer.Exit(code=1)
         skipped_remote: list[str] = []
-        wrap_mcp_config(
-            mcp,
-            policy,
-            profile=profile,
-            include_remote_no_auth=include_remote_no_auth,
-            skipped_remote=skipped_remote,
-        )
+        try:
+            wrap_mcp_config(
+                mcp,
+                policy,
+                profile=profile,
+                include_remote_no_auth=include_remote_no_auth,
+                include_remote_oauth=include_remote_oauth,
+                token_store=token_store,
+                skipped_remote=skipped_remote,
+            )
+        except (ValueError, OAuthError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
         console.print(f"Wrapped MCP servers in {mcp}.")
         if skipped_remote:
             joined = ", ".join(skipped_remote)
             console.print(
                 f"[yellow]Skipped remote MCP server(s) without static headers:[/yellow] {joined}. "
                 "Left untouched to preserve native host OAuth login (Claude Code hooks remain active). "
-                "Re-run with --include-remote-no-auth to wrap them explicitly."
+                "Run 'taintseal auth login --url <URL>' first, or re-run with --include-remote-oauth "
+                "(or --include-remote-no-auth) to wrap them explicitly."
             )
     if claude_code is not None:
         install_claude_code_hooks(claude_code, policy, profile=profile)
@@ -308,6 +338,16 @@ def cmd_proxy_remote(
         "--transport",
         help="Remote MCP transport (auto|streamable-http|sse).",
     ),
+    auth: str = typer.Option(
+        "auto",
+        "--auth",
+        help="Remote authentication mode (auto|oauth|none).",
+    ),
+    token_store: Optional[Path] = typer.Option(
+        None,
+        "--token-store",
+        help="Custom OAuth token store path (default ~/.taintseal/oauth_tokens.json).",
+    ),
     header_env: Optional[list[str]] = typer.Option(
         None,
         "--header-env",
@@ -337,6 +377,13 @@ def cmd_proxy_remote(
             err=True,
         )
         raise typer.Exit(code=1)
+    norm_auth = auth.strip().lower()
+    if norm_auth not in ("auto", "oauth", "none"):
+        typer.echo(
+            f"Error: invalid --auth '{auth}' (expected auto, oauth, or none).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     if not math.isfinite(timeout) or timeout <= 0:
         typer.echo("Error: --timeout must be a finite positive number.", err=True)
         raise typer.Exit(code=1)
@@ -346,6 +393,19 @@ def cmd_proxy_remote(
     except RemoteTransportError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1)
+    if norm_auth == "oauth" and any(k.lower() == "authorization" for k in headers):
+        typer.echo("Error: cannot combine --auth oauth with static Authorization header via --header-env.", err=True)
+        raise typer.Exit(code=1)
+    if norm_auth == "oauth":
+        from urllib.parse import urlsplit
+
+        try:
+            canon_u = canonicalize_resource_url(url)
+            lb = is_loopback_host(urlsplit(canon_u).hostname or "")
+            validate_oauth_endpoint_url(canon_u, allow_http_loopback=lb, allow_loopback_host=lb)
+        except OAuthError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
     if not policy.exists():
         typer.echo(f"Error: policy file not found: {policy}", err=True)
         raise typer.Exit(code=1)
@@ -355,6 +415,7 @@ def cmd_proxy_remote(
         policy.parent.resolve(strict=False),
         explicit_id=session or os.environ.get("TAINTSEAL_SESSION_ID"),
     )
+    tok_store = None if norm_auth == "none" else OAuthTokenStore(token_store)
     proxy = MCPRemoteProxy(
         server_name=server,
         url=url,
@@ -364,6 +425,8 @@ def cmd_proxy_remote(
         transport=norm_transport,
         headers=headers,
         timeout=timeout,
+        auth_mode=norm_auth,
+        token_store=tok_store,
     )
 
     async def _run() -> int:
@@ -515,3 +578,226 @@ def cmd_audit_verify(
         raise typer.Exit(code=0)
     console.print(f"[red]TAMPERED:[/red] {err}")
     raise typer.Exit(code=1)
+
+
+def _precheck_audit_log_path(log_path: Path) -> None:
+    """Validate existing audit.jsonl tail integrity without creating any new files."""
+    if log_path.exists():
+        with open(log_path, "rb") as fh:
+            AuditLogger._read_last_hash(fh)
+    elif log_path.parent.exists() and not os.access(log_path.parent, os.W_OK):
+        raise OSError(f"Audit log directory is not writable: {log_path.parent}")
+
+
+@auth_app.command("login")
+def cmd_auth_login(
+    url: str = typer.Option(..., "--url", help="Remote MCP server URL to authenticate against."),
+    scope: Optional[str] = typer.Option(None, "--scope", help="Optional OAuth scope override."),
+    client_id: Optional[str] = typer.Option(None, "--client-id", help="Optional pre-registered OAuth client_id."),
+    client_secret_env: Optional[str] = typer.Option(
+        None,
+        "--client-secret-env",
+        help="Environment variable holding client_secret (requires --client-id).",
+    ),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Do not open a browser automatically."),
+    timeout: float = typer.Option(180.0, "--timeout", help="Browser callback timeout in seconds."),
+    http_timeout: float = typer.Option(30.0, "--http-timeout", help="OAuth HTTP request timeout in seconds."),
+    token_store: Optional[Path] = typer.Option(None, "--token-store", help="Custom OAuth token store path."),
+    log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
+) -> None:
+    """Run interactive OAuth 2.1 Authorization Code + PKCE (S256) login."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        typer.echo("Error: --timeout must be a finite positive number.", err=True)
+        raise typer.Exit(code=1)
+    if not math.isfinite(http_timeout) or http_timeout <= 0:
+        typer.echo("Error: --http-timeout must be a finite positive number.", err=True)
+        raise typer.Exit(code=1)
+    try:
+        canonical = canonicalize_resource_url(url)
+    except OAuthError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if client_id is not None and not client_id.strip():
+        typer.echo("Error: --client-id must be non-empty.", err=True)
+        raise typer.Exit(code=1)
+    client_secret: str | None = None
+    if client_secret_env is not None:
+        if not client_id:
+            typer.echo("Error: --client-secret-env requires --client-id.", err=True)
+            raise typer.Exit(code=1)
+        env_name = client_secret_env.strip()
+        if not _ENV_VAR_NAME_RE.match(env_name):
+            typer.echo("Error: invalid environment variable name in --client-secret-env.", err=True)
+            raise typer.Exit(code=1)
+        raw_secret = os.environ.get(env_name, "")
+        if not raw_secret or not _is_safe_header_value(raw_secret):
+            typer.echo(
+                f"Error: environment variable '{env_name}' for --client-secret-env is not set, empty, or unsafe.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        client_secret = raw_secret
+
+    log_path = log or _default_log()
+    store = OAuthTokenStore(token_store)
+    try:
+        prev_entries = store.snapshot_entries()
+        _precheck_audit_log_path(log_path)
+    except (OAuthStoreError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    from taintseal import oauth as oauth_mod
+
+    try:
+        rec = oauth_mod.login_oauth(
+            canonical,
+            store,
+            scope=scope,
+            client_id=client_id,
+            client_secret=client_secret,
+            open_browser=not no_browser,
+            login_timeout=timeout,
+            http_timeout=http_timeout,
+            on_authorize_url=lambda auth_url: console.print(f"Open authorization URL:\n{auth_url}"),
+        )
+    except OAuthError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        audit = AuditLogger(log_path)
+        audit.append(
+            AuditEntry(
+                timestamp=time.time(),
+                session_key="system",
+                profile="system",
+                server="taintseal",
+                tool="auth.login",
+                args_digest=compute_args_digest({"resource": rec.resource, "issuer": rec.issuer}),
+                state_before={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                state_after={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                decision=DecisionAction.ALLOW,
+                matched_rule="oauth-login",
+                reason=f"OAuth 2.1 login succeeded for {sanitize_url(rec.resource)} (client_id={rec.client_id}).",
+            )
+        )
+    except Exception as exc:
+        try:
+            store.restore_entries(prev_entries)
+        except Exception:
+            pass
+        typer.echo(f"Error: failed to write audit log (rolled back login): {exc}", err=True)
+        raise typer.Exit(code=1)
+    console.print(f"[green]Authenticated:[/green] {rec.resource} (stored securely with 0600 permissions).")
+
+
+@auth_app.command("status")
+def cmd_auth_status(
+    url: Optional[str] = typer.Option(None, "--url", help="Filter status to a single remote MCP URL."),
+    as_json: bool = typer.Option(False, "--json", help="Print redacted token summaries as JSON."),
+    token_store: Optional[Path] = typer.Option(None, "--token-store", help="Custom OAuth token store path."),
+) -> None:
+    """Display redacted OAuth 2.1 login status without exposing secrets."""
+    store = OAuthTokenStore(token_store)
+    try:
+        if url is not None:
+            rec = store.get(url)
+            entries = [rec] if rec is not None else []
+        else:
+            entries = store.list_entries()
+    except (OAuthError, OAuthStoreError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    summaries = [e.safe_summary() for e in entries]
+    if as_json:
+        typer.echo(json.dumps(summaries, indent=2))
+        return
+    if not summaries:
+        console.print("No stored OAuth logins.")
+        return
+    table = Table(title="TaintSeal OAuth 2.1 Status")
+    table.add_column("Resource", no_wrap=True, overflow="ignore")
+    table.add_column("Issuer")
+    table.add_column("Client ID")
+    table.add_column("Refresh Token")
+    table.add_column("Expired")
+    for s in summaries:
+        table.add_row(
+            str(s["resource"]),
+            str(s["issuer"]),
+            str(s["client_id"]),
+            "yes" if s["has_refresh_token"] else "no",
+            "yes" if s["expired"] else "no",
+        )
+    console.print(table)
+
+
+@auth_app.command("logout")
+def cmd_auth_logout(
+    url: Optional[str] = typer.Option(None, "--url", help="Remote MCP URL to remove from token store."),
+    all_entries: bool = typer.Option(False, "--all", help="Remove all stored OAuth logins."),
+    token_store: Optional[Path] = typer.Option(None, "--token-store", help="Custom OAuth token store path."),
+    log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
+) -> None:
+    """Remove stored OAuth 2.1 tokens and record an audit log entry."""
+    if bool(url) == bool(all_entries):
+        typer.echo("Error: specify exactly one of --url or --all.", err=True)
+        raise typer.Exit(code=1)
+    canonical: str | None = None
+    if url is not None:
+        try:
+            canonical = canonicalize_resource_url(url)
+        except OAuthError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
+
+    log_path = log or _default_log()
+    store = OAuthTokenStore(token_store)
+    try:
+        prev_entries = store.snapshot_entries()
+        _precheck_audit_log_path(log_path)
+    except (OAuthStoreError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        if all_entries:
+            removed = store.clear()
+            target_desc = "all"
+        else:
+            assert canonical is not None
+            removed = 1 if store.delete(canonical) else 0
+            target_desc = sanitize_url(canonical)
+    except OAuthStoreError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        audit = AuditLogger(log_path)
+        audit.append(
+            AuditEntry(
+                timestamp=time.time(),
+                session_key="system",
+                profile="system",
+                server="taintseal",
+                tool="auth.logout",
+                args_digest=compute_args_digest({"target": target_desc, "removed": removed}),
+                state_before={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                state_after={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                decision=DecisionAction.ALLOW,
+                matched_rule="oauth-logout",
+                reason=f"OAuth logout target={target_desc} removed={removed}.",
+            )
+        )
+    except Exception as exc:
+        try:
+            if removed > 0:
+                store.restore_entries(prev_entries)
+        except Exception:
+            pass
+        typer.echo(f"Error: failed to write audit log (rolled back logout): {exc}", err=True)
+        raise typer.Exit(code=1)
+    console.print(f"Removed {removed} OAuth login(s).")

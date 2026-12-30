@@ -154,6 +154,8 @@ def _parse_proxy_remote_args(args: list[str]) -> dict[str, Any] | None:
         "orig_empty_headers": False,
         "orig_had_env": False,
         "header_envs": [],
+        "auth": None,
+        "token_store": None,
     }
     seen_header_lower: set[str] = set()
     seen_env_vars: set[str] = set()
@@ -185,6 +187,8 @@ def _parse_proxy_remote_args(args: list[str]) -> dict[str, Any] | None:
             "--policy",
             "--profile",
             "--transport",
+            "--auth",
+            "--token-store",
             "--session",
             "--db",
             "--log",
@@ -209,6 +213,14 @@ def _parse_proxy_remote_args(args: list[str]) -> dict[str, Any] | None:
             meta["url_key"] = val
         elif flag == "--orig-type":
             meta["orig_type"] = val
+        elif flag == "--auth":
+            if meta["auth"] is not None or val not in ("auto", "oauth", "none"):
+                return None
+            meta["auth"] = val
+        elif flag == "--token-store":
+            if meta["token_store"] is not None or not val or not val.strip():
+                return None
+            meta["token_store"] = val
         elif flag == "--header-env":
             if val is None or "=" not in val:
                 return None
@@ -230,17 +242,22 @@ def wrap_mcp_config(
     profile: str = "ide:claude-code",
     *,
     include_remote_no_auth: bool = False,
+    include_remote_oauth: bool = False,
+    token_store: Path | None = None,
     skipped_remote: list[str] | None = None,
 ) -> Path:
-    """Idempotently wrap stdio and (optionally headerless) remote MCP server entries."""
+    """Idempotently wrap stdio and (optionally headerless/OAuth) remote MCP server entries."""
+    from taintseal.oauth import OAuthTokenStore
+
     data = json.loads(config_path.read_text(encoding="utf-8"))
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
         return config_path
 
+    oauth_store = OAuthTokenStore(token_store)
     resolved_policy = str(policy_path.resolve(strict=False))
     # Phase 1: Validate all candidate remote entries before mutating anything (atomic failure).
-    pending_remote_wraps: list[tuple[str, dict[str, Any], str, str, dict[str, str], bool]] = []
+    pending_remote_wraps: list[tuple[str, dict[str, Any], str, str, dict[str, str], bool, str | None]] = []
     for name, spec in servers.items():
         if not isinstance(spec, dict) or _is_wrapped_spec(spec):
             continue
@@ -261,12 +278,33 @@ def wrap_mcp_config(
         raw_headers = spec.get("headers")
         has_headers = isinstance(raw_headers, dict) and len(raw_headers) > 0
         orig_empty_headers = isinstance(raw_headers, dict) and len(raw_headers) == 0
+        auth_flag: str | None = None
         if not has_headers:
-            if not include_remote_no_auth:
+            cached_oauth = oauth_store.has_token(raw_url)
+            if include_remote_oauth or cached_oauth:
+                from urllib.parse import urlsplit
+
+                from taintseal.oauth import (
+                    OAuthError,
+                    canonicalize_resource_url,
+                    is_loopback_host,
+                    validate_oauth_endpoint_url,
+                )
+
+                try:
+                    canon_u = canonicalize_resource_url(raw_url)
+                    lb = is_loopback_host(urlsplit(canon_u).hostname or "")
+                    validate_oauth_endpoint_url(canon_u, allow_http_loopback=lb, allow_loopback_host=lb)
+                except OAuthError as exc:
+                    raise ValueError(f"Remote MCP server '{name}': {exc}") from exc
+                auth_flag = "oauth"
+                hdrs: dict[str, str] = {}
+            elif include_remote_no_auth:
+                hdrs = {}
+            else:
                 if skipped_remote is not None:
                     skipped_remote.append(str(name))
                 continue
-            hdrs: dict[str, str] = {}
         else:
             hdrs = {}
             seen_low: set[str] = set()
@@ -285,7 +323,7 @@ def wrap_mcp_config(
                     )
                 seen_low.add(hk_s.lower())
                 hdrs[hk_s] = hv_s
-        pending_remote_wraps.append((str(name), spec, url_key, raw_url, hdrs, orig_empty_headers))
+        pending_remote_wraps.append((str(name), spec, url_key, raw_url, hdrs, orig_empty_headers, auth_flag))
 
     changed = False
     for name, spec in servers.items():
@@ -310,7 +348,7 @@ def wrap_mcp_config(
         ]
         changed = True
 
-    for name, spec, url_key, raw_url, hdrs, orig_empty_headers in pending_remote_wraps:
+    for name, spec, url_key, raw_url, hdrs, orig_empty_headers, auth_flag in pending_remote_wraps:
         had_env_field = "env" in spec
         raw_env = spec.get("env")
         env_map: dict[str, str] = (
@@ -339,6 +377,8 @@ def wrap_mcp_config(
             "--transport",
             inferred_transport,
         ]
+        if auth_flag is not None:
+            proxy_args.extend(["--auth", auth_flag])
         if url_key != "url":
             proxy_args.extend(["--url-key", url_key])
         if orig_type is not None:

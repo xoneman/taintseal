@@ -107,7 +107,26 @@ def _unwrap_remote_proxy_command(cmd_parts: list[str]) -> tuple[str, str] | None
             flag, raw_v = tok.split("=", 1)
             val = raw_v.strip()
             i += 1
-        elif tok in ("--url", "--orig-type", "--transport") and i + 1 < len(cmd_parts):
+        elif (
+            tok
+            in (
+                "--url",
+                "--orig-type",
+                "--transport",
+                "--auth",
+                "--token-store",
+                "--server",
+                "--policy",
+                "--profile",
+                "--header-env",
+                "--session",
+                "--db",
+                "--log",
+                "--timeout",
+                "--url-key",
+            )
+            and i + 1 < len(cmd_parts)
+        ):
             flag = tok
             val = cmd_parts[i + 1].strip()
             i += 2
