@@ -8,6 +8,7 @@ import os
 import random
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -95,11 +96,33 @@ class SessionStateStore:
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path if db_path is not None else Path.home() / ".taintseal" / "state.db"
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.db_path.parent, 0o700)
-        except OSError:
-            pass
+        parent = self.db_path.parent
+        created_parent = not parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        default_dir = (Path.home() / ".taintseal").resolve(strict=False)
+        if created_parent or parent.resolve(strict=False) == default_dir:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if p.is_symlink():
+                raise ValueError(f"Refusing to open symlinked state DB file: {p.name}")
+            if p.exists():
+                try:
+                    st = os.lstat(p)
+                except OSError as exc:
+                    raise ValueError(f"Cannot inspect state DB file: {p.name}") from exc
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"State DB path is not a regular file: {p.name}")
+        if not os.path.lexists(self.db_path):
+            oflags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self.db_path), oflags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         self._lock = threading.Lock()
         self._conn = self._connect()
         self._run_tx(self._init_schema)

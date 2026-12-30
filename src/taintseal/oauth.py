@@ -12,6 +12,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -28,6 +29,7 @@ from typing import Any, Iterator
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from taintseal.remote_proxy import (
+    _WWW_AUTH_PARAM_RE,
     FrameTooLargeError,
     RemoteTransportError,
     _is_safe_header_value,
@@ -43,6 +45,31 @@ from taintseal.remote_proxy import (
 _MAX_OAUTH_RESPONSE_BYTES = 1_048_576  # 1 MiB cap for metadata/DCR/token responses
 _STORE_SCHEMA_VERSION = 1
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _sanitize_error_code(raw: Any) -> str:
+    if isinstance(raw, str) and _SAFE_ERROR_CODE_RE.fullmatch(raw):
+        return raw
+    return "invalid_error_code"
+
+
+def _extract_raw_www_auth_param(header_val: str, target_key: str) -> str | None:
+    """Extract raw (unsanitized) WWW-Authenticate parameter, rejecting duplicate keys fail-closed."""
+    parts = header_val.strip().split(None, 1)
+    if len(parts) < 2:
+        return None
+    want = target_key.lower()
+    found: str | None = None
+    for match in _WWW_AUTH_PARAM_RE.finditer(parts[1]):
+        if match.group(1).lower() == want:
+            if found is not None:
+                raise OAuthError(f"Duplicate '{target_key}' parameter in WWW-Authenticate header.")
+            if match.group(2) is not None:
+                found = re.sub(r"\\(.)", r"\1", match.group(2))
+            elif match.group(3) is not None:
+                found = match.group(3)
+    return found
 
 
 class OAuthError(RuntimeError):
@@ -136,6 +163,14 @@ def validate_oauth_endpoint_url(
     host = (parsed.hostname or "").lower()
     if _is_non_canonical_numeric_ipv4(host):
         raise OAuthError(f"Rejected non-canonical numeric IPv4 host in OAuth URL: {sanitize_url(url)}")
+    try:
+        ip_lit = ipaddress.ip_address(host.strip().rstrip("."))
+        if isinstance(ip_lit, ipaddress.IPv6Address) and ip_lit.ipv4_mapped is not None:
+            ip_lit = ip_lit.ipv4_mapped
+        if ip_lit.is_link_local or str(ip_lit) == "fd00:ec2::254":
+            raise OAuthError(f"Rejected link-local/metadata IP literal in OAuth URL: {sanitize_url(url)}")
+    except ValueError:
+        pass
     loopback = is_loopback_host(host)
     if loopback and not allow_loopback_host:
         raise OAuthError(f"Rejected loopback OAuth endpoint for non-loopback target: {sanitize_url(url)}")
@@ -245,24 +280,52 @@ class OAuthTokenRecord:
 
 def _validate_record_fields(rec: OAuthTokenRecord) -> OAuthTokenRecord:
     canonical = canonicalize_resource_url(rec.resource)
-    if not isinstance(rec.access_token, str) or not _is_safe_header_value(rec.access_token):
+    if not isinstance(rec.access_token, str) or not rec.access_token.strip() or not _is_safe_header_value(rec.access_token):
         raise OAuthStoreError("OAuth access_token is empty or contains forbidden control/non-latin-1 characters.")
     if not isinstance(rec.token_type, str) or rec.token_type.lower() != "bearer":
         raise OAuthStoreError("Only Bearer OAuth token_type is supported.")
-    if not isinstance(rec.client_id, str) or not rec.client_id.strip():
-        raise OAuthStoreError("OAuth client_id must be a non-empty string.")
+    if not isinstance(rec.client_id, str) or not rec.client_id.strip() or not _is_safe_header_value(rec.client_id):
+        raise OAuthStoreError("OAuth client_id must be a non-empty safe string.")
     if not isinstance(rec.issuer, str) or not rec.issuer.strip():
         raise OAuthStoreError("OAuth issuer must be a non-empty string.")
+    try:
+        validate_remote_url(rec.issuer)
+    except RemoteTransportError as exc:
+        raise OAuthStoreError("OAuth issuer must be a valid safe URL.") from exc
     if not isinstance(rec.token_endpoint, str) or not rec.token_endpoint.strip():
         raise OAuthStoreError("OAuth token_endpoint must be a non-empty string.")
-    if rec.refresh_token is not None and (not isinstance(rec.refresh_token, str) or not rec.refresh_token):
-        raise OAuthStoreError("OAuth refresh_token must be a non-empty string or None.")
-    if rec.client_secret is not None and (not isinstance(rec.client_secret, str) or not rec.client_secret):
-        raise OAuthStoreError("OAuth client_secret must be a non-empty string or None.")
+    try:
+        validate_remote_url(rec.token_endpoint)
+    except RemoteTransportError as exc:
+        raise OAuthStoreError("OAuth token_endpoint must be a valid safe URL.") from exc
+    if rec.refresh_token is not None and (
+        not isinstance(rec.refresh_token, str)
+        or not rec.refresh_token.strip()
+        or not _is_safe_header_value(rec.refresh_token)
+    ):
+        raise OAuthStoreError("OAuth refresh_token must be a non-empty safe string or None.")
+    if rec.client_secret is not None and (
+        not isinstance(rec.client_secret, str)
+        or not rec.client_secret.strip()
+        or not _is_safe_header_value(rec.client_secret)
+    ):
+        raise OAuthStoreError("OAuth client_secret must be a non-empty safe string or None.")
+    if rec.scope is not None and (
+        not isinstance(rec.scope, str) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rec.scope)
+    ):
+        raise OAuthStoreError("OAuth scope must be a safe string without control characters or None.")
     if rec.expires_at is not None and (
-        not isinstance(rec.expires_at, (int, float)) or not math.isfinite(rec.expires_at)
+        isinstance(rec.expires_at, bool)
+        or not isinstance(rec.expires_at, (int, float))
+        or not math.isfinite(rec.expires_at)
     ):
         raise OAuthStoreError("OAuth expires_at must be a finite number or None.")
+    if (
+        isinstance(rec.updated_at, bool)
+        or not isinstance(rec.updated_at, (int, float))
+        or not math.isfinite(rec.updated_at)
+    ):
+        raise OAuthStoreError("OAuth updated_at must be a finite number.")
     return OAuthTokenRecord(
         resource=canonical,
         issuer=rec.issuer,
@@ -331,14 +394,24 @@ class OAuthTokenStore:
         parent = self.path.parent
         created_parent = not parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        is_default_dir = parent.resolve(strict=False) == default_token_store_path().parent.resolve(strict=False)
+        is_default_dir = parent.resolve(strict=False) == (Path.home() / ".taintseal").resolve(strict=False)
         if created_parent or is_default_dir:
             try:
                 os.chmod(parent, 0o700)
             except OSError:
                 pass
-        lock_fd = os.open(str(self._lock_path()), os.O_RDWR | os.O_CREAT, 0o600)
+        oflags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
+            lock_fd = os.open(str(self._lock_path()), oflags, 0o600)
+        except OSError as exc:
+            raise OAuthStoreError(f"Failed to open OAuth lockfile '{self._lock_path().name}' (symlink or unreadable).") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                raise OAuthStoreError(f"OAuth lockfile '{self._lock_path().name}' must be a regular file.")
+            try:
+                os.fchmod(lock_fd, 0o600)
+            except OSError:
+                pass
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
                 yield
@@ -392,7 +465,7 @@ class OAuthTokenStore:
         parent = self.path.parent
         created_parent = not parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        is_default_dir = parent.resolve(strict=False) == default_token_store_path().parent.resolve(strict=False)
+        is_default_dir = parent.resolve(strict=False) == (Path.home() / ".taintseal").resolve(strict=False)
         if created_parent or is_default_dir:
             try:
                 os.chmod(parent, 0o700)
@@ -565,13 +638,13 @@ def discover_protected_resource_metadata(
 
     explicit_prm: str | None = None
     if www_authenticate:
-        wa = parse_www_authenticate(www_authenticate)
-        raw_prm = wa.get("resource_metadata")
+        raw_prm = _extract_raw_www_auth_param(www_authenticate, "resource_metadata")
         if raw_prm:
             try:
+                validate_remote_url(raw_prm)
                 checked = assert_same_origin(canonical, raw_prm)
             except RemoteTransportError as exc:
-                raise OAuthError(f"Rejected cross-origin resource_metadata URL: {sanitize_url(raw_prm)}") from exc
+                raise OAuthError(f"Rejected invalid or cross-origin resource_metadata URL: {sanitize_url(raw_prm)}") from exc
             explicit_prm = validate_oauth_endpoint_url(
                 checked,
                 allow_http_loopback=target_is_loopback,
@@ -860,8 +933,8 @@ def _post_token_form(
         err_code = ""
         try:
             parsed = json.loads(raw.decode("utf-8", errors="replace"))
-            if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-                err_code = f" ({parsed['error']})"
+            if isinstance(parsed, dict) and parsed.get("error") is not None:
+                err_code = f" ({_sanitize_error_code(parsed['error'])})"
         except json.JSONDecodeError:
             pass
         raise OAuthError(f"OAuth token endpoint returned HTTP {status}{err_code}.")
@@ -932,7 +1005,23 @@ def login_oauth(
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if done_event.is_set():
+                self.send_response(409)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             params = parse_qs(parsed.query, keep_blank_values=True)
+            for dup_key in ("state", "code", "error"):
+                if len(params.get(dup_key, [])) > 1:
+                    result["error"] = f"OAuth callback contains duplicate '{dup_key}' parameter."
+                    body = b"<html><body><h1>Authentication failed</h1><p>Duplicate OAuth callback parameter.</p></body></html>"
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    done_event.set()
+                    return
             recv_state = (params.get("state") or [""])[0]
             if not hmac.compare_digest(recv_state.encode("utf-8"), state.encode("utf-8")):
                 result["error"] = "OAuth callback state mismatch (possible CSRF)."
@@ -946,7 +1035,7 @@ def login_oauth(
                 return
             oauth_err = (params.get("error") or [""])[0]
             if oauth_err:
-                result["error"] = f"OAuth authorization rejected by server: {oauth_err}"
+                result["error"] = f"OAuth authorization rejected by server: {_sanitize_error_code(oauth_err)}"
                 body = b"<html><body><h1>Authentication failed</h1><p>Authorization was denied.</p></body></html>"
                 self.send_response(400)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

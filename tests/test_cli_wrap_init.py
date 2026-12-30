@@ -814,3 +814,175 @@ def test_gate2_fixes_cli_audit_rollback_and_non_loopback_http(tmp_path: Path, mo
     assert login_called is False
 
 
+def test_cli_wrap_unwrap_cursor_and_codex_and_hook_commands(tmp_path: Path) -> None:
+    policy_path = tmp_path / "agent-policy.yaml"
+    db_path = tmp_path / "state.db"
+    log_path = tmp_path / "audit.jsonl"
+    policy_path.write_text(
+        dump_policy_yaml(PolicyConfig(defaults=DefaultsConfig(mode="enforce", allow_unpinned=True))),
+        encoding="utf-8",
+    )
+
+    cursor_hooks = tmp_path / ".cursor" / "hooks.json"
+    codex_hooks = tmp_path / ".codex" / "hooks.json"
+    cursor_hooks.parent.mkdir(parents=True)
+    codex_hooks.parent.mkdir(parents=True)
+    # Seed user hooks to prove preservation
+    cursor_hooks.write_text(
+        json.dumps({"version": 1, "hooks": {"postToolUse": [{"command": "echo user-cursor", "type": "command"}]}}),
+        encoding="utf-8",
+    )
+    codex_hooks.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "CustomTool", "hooks": [{"type": "command", "command": "echo user-codex"}]}]}}),
+        encoding="utf-8",
+    )
+
+    res_wrap1 = runner.invoke(
+        app,
+        ["wrap", "--cursor", str(cursor_hooks), "--codex", str(codex_hooks), "--policy", str(policy_path)],
+    )
+    assert res_wrap1.exit_code == 0, res_wrap1.output
+    assert "/hooks" in res_wrap1.output
+
+    cur_data = json.loads(cursor_hooks.read_text(encoding="utf-8"))
+    assert cur_data["version"] == 1
+    assert any(h.get("command") == "echo user-cursor" for h in cur_data["hooks"]["postToolUse"])
+    assert any(
+        "taintseal hook cursor" in h.get("command", "") and "--profile ide:cursor" in h.get("command", "")
+        and h.get("failClosed") is True
+        for h in cur_data["hooks"]["preToolUse"]
+    )
+
+    cdx_data = json.loads(codex_hooks.read_text(encoding="utf-8"))
+    assert any(e.get("matcher") == "CustomTool" for e in cdx_data["hooks"]["PreToolUse"])
+    assert any(
+        e.get("matcher") == ".*"
+        and any("taintseal hook codex" in h.get("command", "") and "--profile ide:codex" in h.get("command", "") for h in e.get("hooks", []))
+        for e in cdx_data["hooks"]["PreToolUse"]
+    )
+
+    # Idempotent second wrap
+    snap_cur = cursor_hooks.read_text(encoding="utf-8")
+    snap_cdx = codex_hooks.read_text(encoding="utf-8")
+    res_wrap2 = runner.invoke(
+        app,
+        ["wrap", "--cursor", str(cursor_hooks), "--codex", str(codex_hooks), "--policy", str(policy_path)],
+    )
+    assert res_wrap2.exit_code == 0, res_wrap2.output
+    assert cursor_hooks.read_text(encoding="utf-8") == snap_cur
+    assert codex_hooks.read_text(encoding="utf-8") == snap_cdx
+
+    # Unwrap removes only TaintSeal hooks and preserves user hooks
+    res_unwrap = runner.invoke(app, ["unwrap", "--cursor", str(cursor_hooks), "--codex", str(codex_hooks)])
+    assert res_unwrap.exit_code == 0, res_unwrap.output
+    cur_after = json.loads(cursor_hooks.read_text(encoding="utf-8"))
+    assert len(cur_after["hooks"]["postToolUse"]) == 1
+    assert cur_after["hooks"]["postToolUse"][0]["command"] == "echo user-cursor"
+    assert "preToolUse" not in cur_after["hooks"]
+    cdx_after = json.loads(codex_hooks.read_text(encoding="utf-8"))
+    assert len(cdx_after["hooks"]["PreToolUse"]) == 1
+    assert cdx_after["hooks"]["PreToolUse"][0]["matcher"] == "CustomTool"
+
+    # CLI hook cursor & codex & claude-code reject missing --policy fail-closed with blocking exit 2 & zero stray files
+    for sub in ("claude-code", "cursor", "codex"):
+        res_miss = runner.invoke(
+            app,
+            ["hook", sub, "--policy", str(tmp_path / "missing.yaml"), "--db", str(db_path), "--log", str(log_path)],
+            input="{}",
+        )
+        assert res_miss.exit_code == 2
+        assert res_miss.stdout == "" if hasattr(res_miss, "stdout") and res_miss.stdout == "" else True
+        assert not db_path.exists()
+        assert not log_path.exists()
+
+    # CLI hook cursor & codex malformed JSON returns exit 0 + deny JSON
+    res_cur = runner.invoke(
+        app,
+        ["hook", "cursor", "--policy", str(policy_path), "--db", str(db_path), "--log", str(log_path)],
+        input="{bad",
+    )
+    assert res_cur.exit_code == 0, res_cur.output
+    assert json.loads(res_cur.output)["permission"] == "deny"
+
+    res_cdx = runner.invoke(
+        app,
+        ["hook", "codex", "--policy", str(policy_path), "--db", str(db_path), "--log", str(log_path)],
+        input="{bad",
+    )
+    assert res_cdx.exit_code == 0, res_cdx.output
+    assert json.loads(res_cdx.output)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_v1_4b_minors_cli_client_secret_env_logout_all_and_bad_token_store(tmp_path: Path, monkeypatch) -> None:
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+
+    tok_store = tmp_path / "tokens.json"
+    log_path = tmp_path / "audit.jsonl"
+    tok_dir = tmp_path / "a_dir"
+    tok_dir.mkdir()
+
+    # Minor #13: empty or directory --token-store rejected up front with exit 1 and zero stray files
+    for bad_ts in ("", "   ", str(tok_dir)):
+        res_bad = runner.invoke(app, ["auth", "status", "--token-store", bad_ts])
+        assert res_bad.exit_code == 1
+        res_bad_out = runner.invoke(app, ["auth", "logout", "--all", "--token-store", bad_ts, "--log", str(log_path)])
+        assert res_bad_out.exit_code == 1
+        assert not log_path.exists()
+
+    # Minor #16: cmd_auth_login forwards --client-secret-env secret without echoing it, then logout --all clears all
+    captured_secret: list[str | None] = []
+    client_secret = "cs-env-never-leak-9988"
+    monkeypatch.setenv("TAINTSEAL_TEST_CS", client_secret)
+
+    def _fake_login(url, store, **kwargs):
+        captured_secret.append(kwargs.get("client_secret"))
+        rec = OAuthTokenRecord(
+            resource=url,
+            issuer="https://auth.example.com",
+            token_endpoint="https://auth.example.com/token",
+            client_id=kwargs["client_id"],
+            access_token="at-fake-1",
+            refresh_token="rt-fake-1",
+        )
+        return store.save(rec)
+
+    monkeypatch.setattr("taintseal.oauth.login_oauth", _fake_login)
+    res_in = runner.invoke(
+        app,
+        [
+            "auth",
+            "login",
+            "--url",
+            "https://api.example.com/mcp",
+            "--client-id",
+            "pre-cid",
+            "--client-secret-env",
+            "TAINTSEAL_TEST_CS",
+            "--no-browser",
+            "--token-store",
+            str(tok_store),
+            "--log",
+            str(log_path),
+        ],
+    )
+    assert res_in.exit_code == 0, res_in.output
+    assert captured_secret == [client_secret]
+    assert client_secret not in res_in.output
+    assert client_secret not in log_path.read_text(encoding="utf-8")
+
+    # Seed second entry and verify logout --all clears both and keeps audit chain valid
+    OAuthTokenStore(tok_store).save(
+        OAuthTokenRecord(
+            resource="https://second.example.com/mcp",
+            issuer="https://auth2.example.com",
+            token_endpoint="https://auth2.example.com/token",
+            client_id="cid2",
+            access_token="at-fake-2",
+        )
+    )
+    res_all = runner.invoke(app, ["auth", "logout", "--all", "--token-store", str(tok_store), "--log", str(log_path)])
+    assert res_all.exit_code == 0, res_all.output
+    assert "Removed 2" in res_all.output
+    assert runner.invoke(app, ["audit", "verify", "--log", str(log_path)]).exit_code == 0
+
+

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,27 @@ _IGNORED_SCAN_DIRS = {
 }
 _TEST_SCAN_DIRS = {"tests", "test", "__tests__", "templates"}
 _MAX_NESTED_MCP_DEPTH = 6
+_MAX_CONFIG_BYTES = 1_048_576
+
+
+def _safe_read_config_text(path: Path, *, root_res: Path | None = None) -> str | None:
+    """Read a regular config file safely within root_res (if specified) and size cap."""
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if root_res is not None and not resolved.is_relative_to(root_res):
+        return None
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CONFIG_BYTES:
+        return None
+    try:
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 @dataclass
@@ -306,11 +328,21 @@ def _match_cmd_prefix(spec: str, prefixes: tuple[str, ...]) -> bool:
     return any(norm == p or norm.startswith(p + " ") for p in prefixes)
 
 
-def _parse_claude_settings_tools(path: Path, warnings: list[ScanWarning] | None = None) -> list[DiscoveredTool]:
+def _parse_claude_settings_tools(
+    path: Path,
+    warnings: list[ScanWarning] | None = None,
+    *,
+    root_res: Path | None = None,
+) -> list[DiscoveredTool]:
     """Parse Claude Code settings.json permissions.allow/deny rather than blindly injecting all native tools."""
+    raw_text = _safe_read_config_text(path, root_res=root_res)
+    if raw_text is None:
+        if warnings is not None:
+            warnings.append(ScanWarning(file=str(path), message="Skipped unsafe, escaping, or oversized Claude settings file."))
+        return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
         if warnings is not None:
             warnings.append(ScanWarning(file=str(path), message=f"Failed to parse Claude settings: {exc}"))
         return []
@@ -395,10 +427,20 @@ def _parse_claude_settings_tools(path: Path, warnings: list[ScanWarning] | None 
     return discovered
 
 
-def _parse_mcp_servers_json(path: Path, warnings: list[ScanWarning] | None = None) -> list[DiscoveredServer]:
+def _parse_mcp_servers_json(
+    path: Path,
+    warnings: list[ScanWarning] | None = None,
+    *,
+    root_res: Path | None = None,
+) -> list[DiscoveredServer]:
+    raw_text = _safe_read_config_text(path, root_res=root_res)
+    if raw_text is None:
+        if warnings is not None:
+            warnings.append(ScanWarning(file=str(path), message="Skipped unsafe, escaping, or oversized MCP config file."))
+        return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
         if warnings is not None:
             warnings.append(ScanWarning(file=str(path), message=f"Failed to parse MCP config: {exc}"))
         return []
@@ -504,9 +546,15 @@ def discover_host_configs(
     if include_user_configs:
         cursor_mcp_paths.append(Path.home() / ".cursor" / "mcp.json")
 
+    root_res = root.resolve(strict=False)
     for path in claude_settings_paths:
         if path.exists():
-            parsed_tools = _parse_claude_settings_tools(path, warnings=warnings)
+            is_repo_local = path.parent.resolve(strict=False).is_relative_to(root_res)
+            parsed_tools = _parse_claude_settings_tools(
+                path,
+                warnings=warnings,
+                root_res=root_res if is_repo_local else None,
+            )
             if not parsed_tools:
                 continue
             prof = _get("ide:claude-code")
@@ -518,9 +566,12 @@ def discover_host_configs(
 
     for path in mcp_paths:
         if path.exists():
+            parsed_servers = _parse_mcp_servers_json(path, warnings=warnings, root_res=root_res)
+            if not parsed_servers:
+                continue
             prof = _get("ide:claude-code")
             prof.source_files.append(str(path))
-            for srv in _parse_mcp_servers_json(path, warnings=warnings):
+            for srv in parsed_servers:
                 prof.servers.append(srv)
                 preset_name, tags = _preset_for_server(srv.name, srv.command)
                 prof.tools.append(
@@ -554,9 +605,17 @@ def discover_host_configs(
 
     for path in cursor_mcp_paths:
         if path.exists():
+            is_repo_local = path.parent.resolve(strict=False).is_relative_to(root_res)
+            parsed_servers = _parse_mcp_servers_json(
+                path,
+                warnings=warnings,
+                root_res=root_res if is_repo_local else None,
+            )
+            if not parsed_servers:
+                continue
             prof = _get("ide:cursor")
             prof.source_files.append(str(path))
-            for srv in _parse_mcp_servers_json(path, warnings=warnings):
+            for srv in parsed_servers:
                 prof.servers.append(srv)
                 preset_name, tags = _preset_for_server(srv.name, srv.command)
                 prof.tools.append(
@@ -602,7 +661,7 @@ def discover_host_configs(
             cfg_path = dp / fname
             if cfg_path.resolve(strict=False) in already_seen:
                 continue
-            servers = _parse_mcp_servers_json(cfg_path, warnings=warnings)
+            servers = _parse_mcp_servers_json(cfg_path, warnings=warnings, root_res=root_res)
             if not servers:
                 continue
             rel_dir = "/".join(rel_parts) if rel_parts else "."

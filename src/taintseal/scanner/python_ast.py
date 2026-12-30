@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1017,8 +1018,12 @@ def _format_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{fn.name}({', '.join(args)})"
 
 
+_MAX_PY_FILE_BYTES = 1_048_576
+
+
 def _iter_python_files(root: Path, *, include_tests: bool = False) -> list[Path]:
     files: list[Path] = []
+    root_res = root.resolve(strict=False)
     visited_dirs: set[tuple[int, int]] = set()
     skip_dirs = IGNORED_DIRS if include_tests else (IGNORED_DIRS | TEST_AND_TEMPLATE_DIRS)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -1039,7 +1044,17 @@ def _iter_python_files(root: Path, *, include_tests: bool = False) -> list[Path]
                 continue
             if not include_tests and _is_test_filename(fname):
                 continue
-            files.append(dp / fname)
+            fpath = dp / fname
+            try:
+                resolved = fpath.resolve(strict=True)
+                if not resolved.is_relative_to(root_res):
+                    continue
+                fst = resolved.stat()
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_PY_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            files.append(fpath)
     return files
 
 

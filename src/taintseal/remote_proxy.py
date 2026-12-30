@@ -110,6 +110,10 @@ def validate_remote_url(url: str) -> str:
         raise RemoteTransportError(
             f"Remote MCP URL must not contain embedded credentials: {sanitize_url(url)}"
         )
+    if "\\" in url.split("?", 1)[0].split("#", 1)[0]:
+        raise RemoteTransportError(
+            f"Remote MCP URL contains forbidden backslash in authority/path: {sanitize_url(url)}"
+        )
     if port is not None and not (1 <= port <= 65535):
         raise RemoteTransportError("Remote MCP URL port is out of range.")
     return url
@@ -276,34 +280,48 @@ class SSEParser:
         i = 0
         n = len(text)
         while i < n:
-            ch = text[i]
             if self._pending_cr:
                 self._pending_cr = False
-                if ch == "\n":
+                if text[i] == "\n":
                     i += 1
                     continue
-            if ch == "\r":
-                ev = self._process_line(self._line_buf)
-                self._line_buf = ""
-                if ev is not None:
-                    events.append(ev)
-                self._pending_cr = True
-                i += 1
-                continue
-            if ch == "\n":
-                ev = self._process_line(self._line_buf)
-                self._line_buf = ""
-                if ev is not None:
-                    events.append(ev)
-                i += 1
-                continue
-            self._line_buf += ch
-            self._line_bytes += len(ch.encode("utf-8"))
-            if self._line_bytes > self.max_event_bytes:
-                raise FrameTooLargeError(
-                    f"SSE line exceeded maximum allowed size of {self.max_event_bytes} bytes."
-                )
-            i += 1
+            pos_r = text.find("\r", i)
+            pos_n = text.find("\n", i)
+            if pos_r == -1 and pos_n == -1:
+                seg = text[i:]
+                self._line_buf += seg
+                self._line_bytes += len(seg.encode("utf-8"))
+                if self._line_bytes > self.max_event_bytes:
+                    raise FrameTooLargeError(
+                        f"SSE line exceeded maximum allowed size of {self.max_event_bytes} bytes."
+                    )
+                break
+            if pos_r == -1:
+                end = pos_n
+                is_cr = False
+            elif pos_n == -1:
+                end = pos_r
+                is_cr = True
+            elif pos_r < pos_n:
+                end = pos_r
+                is_cr = True
+            else:
+                end = pos_n
+                is_cr = False
+            if end > i:
+                seg = text[i:end]
+                self._line_buf += seg
+                self._line_bytes += len(seg.encode("utf-8"))
+                if self._line_bytes > self.max_event_bytes:
+                    raise FrameTooLargeError(
+                        f"SSE line exceeded maximum allowed size of {self.max_event_bytes} bytes."
+                    )
+            ev = self._process_line(self._line_buf)
+            self._line_buf = ""
+            if ev is not None:
+                events.append(ev)
+            self._pending_cr = is_cr
+            i = end + 1
         return events
 
     def feed(self, chunk: bytes) -> list[SSEEvent]:
@@ -521,6 +539,7 @@ class MCPRemoteProxy:
         self._interceptor = MCPMessageInterceptor(server_name, engine, profile, session_key)
         self._write_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._post_semaphore = asyncio.Semaphore(64)
         self._stop_event = threading.Event()
         self._init_lock = asyncio.Lock()
         self._sse_start_lock = asyncio.Lock()
@@ -918,6 +937,17 @@ class MCPRemoteProxy:
         return None
 
     async def _post_json(
+        self,
+        target_url: str,
+        msg: dict[str, Any],
+        host_stdout: Any,
+        *,
+        allow_auto_fallback: bool = False,
+    ) -> Any:
+        async with self._post_semaphore:
+            return await self._post_json_inner(target_url, msg, host_stdout, allow_auto_fallback=allow_auto_fallback)
+
+    async def _post_json_inner(
         self,
         target_url: str,
         msg: dict[str, Any],

@@ -574,12 +574,29 @@ def extract_sensitive_values(
         return []
 
     ctx = _ExtractorContext(level=level, config=config)
+    def _walk_b64_blob(raw_blob: str) -> None:
+        if ctx.remaining_bytes <= 0 or len(raw_blob) > max(config.max_result_bytes * 2, 16384):
+            return
+        try:
+            decoded = base64.b64decode(raw_blob, validate=False).decode("utf-8", errors="ignore")
+        except Exception:
+            return
+        if decoded:
+            ctx.walk_value(decoded, depth=1, key_hint=None)
+
     if isinstance(payload, dict) and _is_mcp_tools_result(payload):
         for item in payload["content"]:
             if ctx.leaves_seen >= _MAX_LEAVES or ctx.remaining_bytes <= 0:
                 break
-            if item.get("type") == "text" and isinstance(item.get("text"), str):
+            itype = item.get("type")
+            if itype == "text" and isinstance(item.get("text"), str):
                 ctx.walk_value(item["text"], depth=0, key_hint=None)
+            elif itype == "resource" and isinstance(item.get("resource"), dict):
+                res_obj = item["resource"]
+                if isinstance(res_obj.get("text"), str):
+                    ctx.walk_value(res_obj["text"], depth=1, key_hint=None)
+                if isinstance(res_obj.get("blob"), str):
+                    _walk_b64_blob(res_obj["blob"])
         if "structuredContent" in payload and payload["structuredContent"] is not None:
             ctx.walk_value(payload["structuredContent"], depth=1, key_hint=None)
         return ctx.results
@@ -590,6 +607,8 @@ def extract_sensitive_values(
                 break
             if isinstance(item.get("text"), str):
                 ctx.walk_value(item["text"], depth=0, key_hint=None)
+            if isinstance(item.get("blob"), str):
+                _walk_b64_blob(item["blob"])
         return ctx.results
 
     ctx.walk_value(payload, depth=0, key_hint=None)

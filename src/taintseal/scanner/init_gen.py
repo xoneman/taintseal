@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -311,7 +313,7 @@ def wrap_mcp_config(
             for hk, hv in raw_headers.items():
                 hk_s = str(hk)
                 hv_s = str(hv)
-                if not _HEADER_NAME_RE.match(hk_s):
+                if not _HEADER_NAME_RE.fullmatch(hk_s):
                     raise ValueError(f"Remote MCP server '{name}' contains an invalid HTTP header name.")
                 if hk_s.lower() in _RESERVED_HEADER_NAMES:
                     raise ValueError(f"Remote MCP server '{name}' uses reserved HTTP header '{hk_s}'.")
@@ -464,6 +466,26 @@ def unwrap_mcp_config(config_path: Path) -> None:
         config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _entry_is_taintseal_hook(entry: Any) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -479,46 +501,258 @@ def install_claude_code_hooks(
     profile: str = "ide:claude-code",
 ) -> None:
     """Idempotently install SessionStart / PreToolUse / PostToolUse hooks in Claude Code settings."""
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    if settings_path.exists():
-        backup_path = settings_path.with_suffix(settings_path.suffix + ".bak")
-        if not backup_path.exists():
-            shutil.copy2(settings_path, backup_path)
-        data = json.loads(settings_path.read_text(encoding="utf-8"))
-    else:
-        data = {}
-
-    hooks_root = data.setdefault("hooks", {})
+    data = _load_hook_json_or_empty(settings_path)
+    hooks_root = data.get("hooks")
+    if hooks_root is None:
+        hooks_root = {}
+        data["hooks"] = hooks_root
+    if not isinstance(hooks_root, dict):
+        raise ValueError(f"Claude Code settings 'hooks' field must be an object: {settings_path}")
     resolved_policy = str(policy_path.resolve(strict=False))
     hook_cmd = f"taintseal hook claude-code --policy {shlex.quote(resolved_policy)} --profile {shlex.quote(profile)}"
 
     for event in _CLAUDE_HOOK_EVENTS:
         entries = hooks_root.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Claude Code settings event '{event}' must be a list: {settings_path}")
         if not any(_entry_is_taintseal_hook(e) for e in entries):
             entries.append({"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd}]})
 
-    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    _backup_once(settings_path)
+    _write_json_atomic(settings_path, data)
 
 
 def uninstall_claude_code_hooks(settings_path: Path) -> None:
     """Remove TaintSeal hook entries from Claude Code settings while preserving user hooks."""
     if not settings_path.exists():
         return
-    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    data = _load_hook_json_or_empty(settings_path)
     hooks_root = data.get("hooks")
-    if not isinstance(hooks_root, dict):
+    if hooks_root is None:
         return
+    if not isinstance(hooks_root, dict):
+        raise ValueError(f"Claude Code settings 'hooks' field must be an object: {settings_path}")
 
+    changed = False
     for event in list(hooks_root.keys()):
         entries = hooks_root[event]
         if isinstance(entries, list):
             filtered = [e for e in entries if not _entry_is_taintseal_hook(e)]
-            if filtered:
-                hooks_root[event] = filtered
-            else:
-                del hooks_root[event]
+            if len(filtered) != len(entries):
+                changed = True
+                if filtered:
+                    hooks_root[event] = filtered
+                else:
+                    del hooks_root[event]
 
+    if not changed:
+        return
     if not hooks_root:
         del data["hooks"]
 
-    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _write_json_atomic(settings_path, data)
+
+
+_CURSOR_HOOK_EVENTS = ("sessionStart", "preToolUse", "postToolUse")
+_CODEX_HOOK_EVENTS = (
+    ("SessionStart", "startup|clear|resume"),
+    ("PreToolUse", ".*"),
+    ("PostToolUse", ".*"),
+)
+
+
+def _is_taintseal_hook_command(cmd: Any, subcmd: str) -> bool:
+    """Match genuine 'taintseal hook <subcmd>' command via shlex argv parsing (never substring match)."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return False
+    if len(tokens) < 3:
+        return False
+    if Path(tokens[0]).name not in ("taintseal", "taintseal.exe"):
+        return False
+    return tokens[1] == "hook" and tokens[2] == subcmd
+
+
+def _load_hook_json_or_empty(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Hook config must be a JSON object: {path}")
+    return raw
+
+
+def _backup_once(path: Path) -> None:
+    if path.exists():
+        backup_path = path.with_suffix(path.suffix + ".bak")
+        if not backup_path.exists():
+            shutil.copy2(path, backup_path)
+
+
+def _cursor_entry_is_taintseal(entry: Any) -> bool:
+    return isinstance(entry, dict) and _is_taintseal_hook_command(entry.get("command"), "cursor")
+
+
+def install_cursor_hooks(
+    hooks_path: Path,
+    policy_path: Path,
+    profile: str = "ide:cursor",
+) -> None:
+    """Idempotently install/upgrade sessionStart / preToolUse (failClosed=true) / postToolUse in .cursor/hooks.json."""
+    data = _load_hook_json_or_empty(hooks_path)
+    data.setdefault("version", 1)
+    hooks_root = data.get("hooks")
+    if hooks_root is None:
+        hooks_root = {}
+        data["hooks"] = hooks_root
+    if not isinstance(hooks_root, dict):
+        raise ValueError(f"Cursor hooks.json 'hooks' field must be an object: {hooks_path}")
+
+    resolved_policy = str(policy_path.resolve(strict=False))
+    hook_cmd = f"taintseal hook cursor --policy {shlex.quote(resolved_policy)} --profile {shlex.quote(profile)}"
+
+    for event in _CURSOR_HOOK_EVENTS:
+        entries = hooks_root.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Cursor hooks.json event '{event}' must be a list: {hooks_path}")
+        existing = next((e for e in entries if _cursor_entry_is_taintseal(e)), None)
+        if existing is None:
+            handler: dict[str, Any] = {"type": "command", "command": hook_cmd}
+            if event == "preToolUse":
+                handler["failClosed"] = True
+            entries.append(handler)
+        else:
+            existing["type"] = "command"
+            existing["command"] = hook_cmd
+            if event == "preToolUse":
+                existing["failClosed"] = True
+
+    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    _backup_once(hooks_path)
+    _write_json_atomic(hooks_path, data)
+
+
+def uninstall_cursor_hooks(hooks_path: Path) -> None:
+    """Remove TaintSeal Cursor hook entries while preserving user hooks."""
+    if not hooks_path.exists():
+        return
+    data = _load_hook_json_or_empty(hooks_path)
+    hooks_root = data.get("hooks")
+    if hooks_root is None:
+        return
+    if not isinstance(hooks_root, dict):
+        raise ValueError(f"Cursor hooks.json 'hooks' field must be an object: {hooks_path}")
+
+    changed = False
+    for event in list(hooks_root.keys()):
+        entries = hooks_root[event]
+        if isinstance(entries, list):
+            filtered = [e for e in entries if not _cursor_entry_is_taintseal(e)]
+            if len(filtered) != len(entries):
+                changed = True
+                if filtered:
+                    hooks_root[event] = filtered
+                else:
+                    del hooks_root[event]
+
+    if not changed:
+        return
+    if not hooks_root:
+        del data["hooks"]
+
+    _write_json_atomic(hooks_path, data)
+
+
+def _codex_hook_is_taintseal(hook_obj: Any) -> bool:
+    return isinstance(hook_obj, dict) and _is_taintseal_hook_command(hook_obj.get("command"), "codex")
+
+
+def _codex_entry_has_taintseal(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    inner = entry.get("hooks")
+    if not isinstance(inner, list):
+        return False
+    return any(_codex_hook_is_taintseal(h) for h in inner)
+
+
+def install_codex_hooks(
+    hooks_path: Path,
+    policy_path: Path,
+    profile: str = "ide:codex",
+) -> None:
+    """Idempotently install/upgrade SessionStart / PreToolUse / PostToolUse hooks in .codex/hooks.json."""
+    data = _load_hook_json_or_empty(hooks_path)
+    hooks_root = data.get("hooks")
+    if hooks_root is None:
+        hooks_root = {}
+        data["hooks"] = hooks_root
+    if not isinstance(hooks_root, dict):
+        raise ValueError(f"Codex hooks.json 'hooks' field must be an object: {hooks_path}")
+
+    resolved_policy = str(policy_path.resolve(strict=False))
+    hook_cmd = f"taintseal hook codex --policy {shlex.quote(resolved_policy)} --profile {shlex.quote(profile)}"
+
+    for event, matcher in _CODEX_HOOK_EVENTS:
+        entries = hooks_root.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Codex hooks.json event '{event}' must be a list: {hooks_path}")
+        existing_entry = next((e for e in entries if _codex_entry_has_taintseal(e)), None)
+        if existing_entry is None:
+            entries.append({"matcher": matcher, "hooks": [{"type": "command", "command": hook_cmd}]})
+        else:
+            if existing_entry.get("matcher") != matcher:
+                existing_entry["matcher"] = matcher
+            for h in existing_entry["hooks"]:
+                if _codex_hook_is_taintseal(h):
+                    h["type"] = "command"
+                    h["command"] = hook_cmd
+
+    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    _backup_once(hooks_path)
+    _write_json_atomic(hooks_path, data)
+
+
+def uninstall_codex_hooks(hooks_path: Path) -> None:
+    """Remove only TaintSeal Codex CLI commands while preserving co-located user hooks."""
+    if not hooks_path.exists():
+        return
+    data = _load_hook_json_or_empty(hooks_path)
+    hooks_root = data.get("hooks")
+    if hooks_root is None:
+        return
+    if not isinstance(hooks_root, dict):
+        raise ValueError(f"Codex hooks.json 'hooks' field must be an object: {hooks_path}")
+
+    changed = False
+    for event in list(hooks_root.keys()):
+        entries = hooks_root[event]
+        if not isinstance(entries, list):
+            continue
+        new_entries: list[Any] = []
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                kept = [h for h in entry["hooks"] if not _codex_hook_is_taintseal(h)]
+                if len(kept) != len(entry["hooks"]):
+                    changed = True
+                    if kept:
+                        updated = dict(entry)
+                        updated["hooks"] = kept
+                        new_entries.append(updated)
+                    continue
+            new_entries.append(entry)
+        if new_entries:
+            hooks_root[event] = new_entries
+        else:
+            del hooks_root[event]
+
+    if not changed:
+        return
+    if not hooks_root:
+        del data["hooks"]
+
+    _write_json_atomic(hooks_path, data)

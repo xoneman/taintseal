@@ -96,6 +96,16 @@ def diff_reports(
     )
 
 
+def _esc_md_cell(value: object) -> str:
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|").replace("`", "\\`")
+
+
+def _esc_md_code(value: object) -> str:
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|").replace("`", "'")
+
+
 def render_pr_comment_markdown(diff: PRDiffSummary) -> str:
     """Render a concise GitHub PR comment summarizing blast-radius changes."""
     lines = ["## TaintSeal Static PR Security Report", ""]
@@ -116,7 +126,10 @@ def render_pr_comment_markdown(diff: PRDiffSummary) -> str:
             ]
         )
         for f in diff.new_findings:
-            lines.append(f"| `{f.rule_id}` | **{f.severity}** | `{f.profile}` | {f.message} |")
+            lines.append(
+                f"| `{_esc_md_code(f.rule_id)}` | **{_esc_md_cell(f.severity)}** | "
+                f"`{_esc_md_code(f.profile)}` | {_esc_md_cell(f.message)} |"
+            )
         lines.append("")
 
     if diff.static_pin_drifts:
@@ -129,7 +142,10 @@ def render_pr_comment_markdown(diff: PRDiffSummary) -> str:
             ]
         )
         for d in diff.static_pin_drifts:
-            lines.append(f"| `{d.key}` | `{d.old_ref}` | `{d.new_ref}` | `{d.old_sha256}` -> `{d.new_sha256}` |")
+            lines.append(
+                f"| `{_esc_md_code(d.key)}` | `{_esc_md_code(d.old_ref)}` | "
+                f"`{_esc_md_code(d.new_ref)}` | `{_esc_md_code(d.old_sha256)}` -> `{_esc_md_code(d.new_sha256)}` |"
+            )
         lines.append("")
 
     if diff.new_unpinned_servers:
@@ -140,17 +156,18 @@ def render_pr_comment_markdown(diff: PRDiffSummary) -> str:
             ]
         )
         for srv in diff.new_unpinned_servers:
-            lines.append(f"- `{srv.ref}` (pin an explicit package version)")
+            lines.append(f"- `{_esc_md_code(srv.ref)}` (pin an explicit package version)")
         lines.append("")
 
     if diff.blast_radius_deltas:
         lines.extend(["### Blast-Radius Score Changes", ""])
         for prof, (b, h) in diff.blast_radius_deltas.items():
-            lines.append(f"- `{prof}`: {b} -> {h}")
+            lines.append(f"- `{_esc_md_code(prof)}`: {b} -> {h}")
         lines.append("")
 
     if diff.mermaid_graph:
-        lines.extend(["<details><summary>Capability Graph</summary>", "", "```mermaid", diff.mermaid_graph, "```", "</details>", ""])
+        safe_graph = diff.mermaid_graph.replace("```", "'''")
+        lines.extend(["<details><summary>Capability Graph</summary>", "", "```mermaid", safe_graph, "```", "</details>", ""])
 
     return "\n".join(lines)
 

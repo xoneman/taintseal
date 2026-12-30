@@ -693,3 +693,133 @@ def test_gate2_fixes_token_store_symlink_flock_and_parent_chmod(tmp_path: Path) 
     mp_store = OAuthTokenStore(mp_store_path)
     entries = mp_store.list_entries()
     assert {e.resource for e in entries} == {f"https://srv-{i}.example.com/mcp" for i in range(6)}
+
+
+def test_v1_4b_minors_raw_prm_userinfo_field_strictness_dup_callback_and_error_sanitization(
+    tmp_path: Path,
+) -> None:
+    # Minor #10: userinfo-spoofed resource_metadata must fail closed BEFORE sanitize_url strips userinfo
+    with pytest.raises(OAuthError):
+        discover_protected_resource_metadata(
+            "https://api.example.com/mcp",
+            www_authenticate='Bearer resource_metadata="https://evil.example.com@api.example.com/.well-known/oauth-protected-resource"',
+        )
+
+    # Minor #11: expires_at=True, updated_at=True, non-finite updated_at, CTL in refresh_token/client_id/client_secret
+    store = OAuthTokenStore(tmp_path / "strict_tokens.json")
+    base_kwargs: dict[str, Any] = {
+        "resource": "https://api.example.com/mcp",
+        "issuer": "https://auth.example.com",
+        "token_endpoint": "https://auth.example.com/token",
+        "client_id": "cid-ok",
+        "access_token": "at-ok",
+    }
+    bad_records = [
+        OAuthTokenRecord(**{**base_kwargs, "expires_at": True}),
+        OAuthTokenRecord(**{**base_kwargs, "updated_at": True}),
+        OAuthTokenRecord(**{**base_kwargs, "updated_at": float("inf")}),
+        OAuthTokenRecord(**{**base_kwargs, "refresh_token": "rt\r\nX-Injected: 1"}),
+        OAuthTokenRecord(**{**base_kwargs, "client_secret": "cs\x00bad"}),
+        OAuthTokenRecord(**{**base_kwargs, "client_id": "cid\nbad"}),
+        OAuthTokenRecord(**{**base_kwargs, "scope": 123}),  # type: ignore[arg-type]
+    ]
+    for rec in bad_records:
+        with pytest.raises(OAuthStoreError):
+            store.save(rec)
+    assert not (tmp_path / "strict_tokens.json").exists()
+
+    # Minor #12 & #14: ANSI/CTL error code sanitization + duplicate callback query parameters rejected
+    base_holder: dict[str, str] = {}
+    mode = {"case": "ansi_token"}
+
+    class EdgeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.endswith("oauth-protected-resource/mcp"):
+                body = json.dumps({"resource": f"{base_holder['url']}/mcp", "authorization_servers": [base_holder["url"]]}).encode("utf-8")
+            else:
+                body = json.dumps(
+                    {
+                        "issuer": base_holder["url"],
+                        "authorization_endpoint": f"{base_holder['url']}/authorize",
+                        "token_endpoint": f"{base_holder['url']}/token",
+                        "code_challenge_methods_supported": ["S256"],
+                    }
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps({"error": "bad\x1b[31m_code"}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, base_url = _start_server(EdgeHandler)
+    base_holder["url"] = base_url
+    try:
+        # ANSI escape in token endpoint error must NOT survive in raised OAuthError message
+        rec = OAuthTokenRecord(
+            resource=f"{base_url}/mcp",
+            issuer=base_url,
+            token_endpoint=f"{base_url}/token",
+            client_id="cid",
+            access_token="at-old",
+            refresh_token="rt-old",
+        )
+        with pytest.raises(OAuthError) as exc_info:
+            refresh_oauth_token(rec, store, timeout=3.0)
+        assert "\x1b" not in str(exc_info.value)
+
+        # Duplicate state parameter on callback -> 400 and fail closed
+        def _dup_cb(auth_url: str) -> None:
+            q = {k: v[0] for k, v in parse_qs(urlsplit(auth_url).query).items()}
+
+            def _hit() -> None:
+                st, _ = _http_get(f"{q['redirect_uri']}?code=c1&state={q['state']}&state=evil")
+                assert st == 400
+
+            threading.Thread(target=_hit, daemon=True).start()
+
+        with pytest.raises(OAuthError, match="duplicate|state"):
+            login_oauth(
+                f"{base_url}/mcp",
+                store,
+                client_id="cid-dup",
+                open_browser=False,
+                login_timeout=5.0,
+                on_authorize_url=_dup_cb,
+            )
+
+        # ANSI escape in callback error query param must be sanitized
+        def _ansi_cb(auth_url: str) -> None:
+            q = {k: v[0] for k, v in parse_qs(urlsplit(auth_url).query).items()}
+
+            def _hit() -> None:
+                st, _ = _http_get(f"{q['redirect_uri']}?state={q['state']}&error=access_denied%1b%5b31m")
+                assert st == 400
+
+            threading.Thread(target=_hit, daemon=True).start()
+
+        with pytest.raises(OAuthError) as cb_exc:
+            login_oauth(
+                f"{base_url}/mcp",
+                store,
+                client_id="cid-ansi",
+                open_browser=False,
+                login_timeout=5.0,
+                on_authorize_url=_ansi_cb,
+            )
+        assert "\x1b" not in str(cb_exc.value)
+    finally:
+        srv.shutdown()
+        srv.server_close()

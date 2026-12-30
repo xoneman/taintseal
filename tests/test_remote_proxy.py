@@ -1784,3 +1784,66 @@ async def test_gate2_fixes_proxy_non_loopback_http_and_short_lived_cross_proc_co
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_v1_4b_minors_auto_corrupt_store_and_missing_refresh_token(tmp_path: Path) -> None:
+    import time
+
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+    from taintseal.remote_proxy import MCPRemoteProxy
+
+    engine, store, _, _ = _build_remote_engine(tmp_path, allow_unpinned=True)
+    tok_path = tmp_path / "oauth_tokens.json"
+    token_store = OAuthTokenStore(tok_path)
+    try:
+        # 1) auth_mode="auto" with corrupt token store MUST fail closed (never silently downgrade to unauth)
+        tok_path.write_text("{corrupt", encoding="utf-8")
+        p_auto = MCPRemoteProxy(
+            "fetch",
+            "https://api.example.com/mcp",
+            engine,
+            "ide:claude-code",
+            "auto-corrupt",
+            auth_mode="auto",
+            token_store=token_store,
+        )
+        io1 = _PipePair()
+        t1 = asyncio.create_task(p_auto.run(io1.reader, io1))
+        await io1.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r1 = await io1.recv_json(timeout=2.0)
+        assert "error" in r1 and "taintseal auth login" in r1["error"]["message"]
+        io1.close()
+        await asyncio.wait_for(t1, timeout=2.0)
+
+        # 2) auth_mode="oauth" with expired token and refresh_token=None MUST fail closed cleanly
+        tok_path.unlink()
+        token_store.save(
+            OAuthTokenRecord(
+                resource="https://api.example.com/mcp",
+                issuer="https://auth.example.com",
+                token_endpoint="https://auth.example.com/token",
+                client_id="cid",
+                access_token="expired-no-rt",
+                refresh_token=None,
+                expires_at=time.time() - 10.0,
+            )
+        )
+        p_nort = MCPRemoteProxy(
+            "fetch",
+            "https://api.example.com/mcp",
+            engine,
+            "ide:claude-code",
+            "oauth-no-rt",
+            auth_mode="oauth",
+            token_store=token_store,
+        )
+        io2 = _PipePair()
+        t2 = asyncio.create_task(p_nort.run(io2.reader, io2))
+        await io2.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r2 = await io2.recv_json(timeout=2.0)
+        assert "error" in r2 and "taintseal auth login" in r2["error"]["message"]
+        io2.close()
+        await asyncio.wait_for(t2, timeout=2.0)
+    finally:
+        store.close()
+
+
