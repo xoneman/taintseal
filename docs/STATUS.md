@@ -6,10 +6,10 @@
 
 ## English
 
-**Last Updated:** 2026-12-30
+**Last Updated:** 2026-12-31
 **Branch:** `main`
 **Remote:** `https://github.com/xoneman/taintseal` (public)
-**Test Suite:** `.venv/bin/python -m pytest -v` → **317 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **19** in `tests/test_remote_proxy.py`, **8** in `tests/test_remote_wrap_hook.py`, **6** in `tests/test_oauth.py`, **12** in `tests/test_cli_wrap_init.py`)
+**Test Suite:** `.venv/bin/python -m pytest -v` → **332 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **20** in `tests/test_remote_proxy.py`, **10** in `tests/test_remote_wrap_hook.py`, **7** in `tests/test_oauth.py`, **14** in `tests/test_cli_wrap_init.py`, **3** in `tests/test_hooks_multi_host.py`, **6** in `tests/test_audit_v0_2_0_fixes.py`, **11** in `tests/test_github_action.py`)
 
 ## Completed Milestones
 
@@ -158,23 +158,30 @@
 | **AC6** | Docs, dual-mode tests & CI | `.venv/bin/python -m pytest -v` & `.venv/bin/pytest -q` (**301 passed**); demo/CLI smoke PASSED; CI pending push | PASS (local) |
 | **AC7** | Two-gate adversarial review | Whole-branch read-only red-team review complete; all 2 Critical & 8 Important findings fixed via RED→GREEN TDD & verified | PASS |
 
+### V1.4c Multi-Host Native Hooks & `v0.2.0` Release Security Audit — Merged on `main` (`8f8941e`)
+- **Hardened shared hook kernel (`src/taintseal/hooks/_common.py`, `6b53741`)**: Extracted shared MCP deferral, alias resolution, and policy-evaluation lifecycle helpers from `claude_code.py`.
+- **Cursor & OpenAI Codex CLI native hooks (`57f14c0`, `556b6f9`)**: Added `src/taintseal/hooks/cursor.py` (`taintseal hook cursor`, `.cursor/hooks.json` with `failClosed: true` and legacy shell/file/MCP events) and `src/taintseal/hooks/codex.py` (`taintseal hook codex`, `.codex/hooks.json` with `".*"` matcher and `tool_output` → `R3-VALUE` capture), plus `taintseal wrap/unwrap --cursor --codex` with per-host default profiles (`ide:claude-code`, `ide:cursor`, `ide:codex`).
+- **V1.4b deferred minors #10–#16 (`9109606`)**: Closed raw `resource_metadata` userinfo checks, strict `_validate_record_fields`, `_sanitize_error_code`, `_validate_token_store_option`, duplicate callback param rejection, and strengthened shared `_assert_stdlib_and_tls_safety` AST guardrail in `tests/test_github_action.py`.
+- **Two-angle independent release security audit (`fa89573`, `tests/test_audit_v0_2_0_fixes.py`)**: Two fresh independent auditors reviewed both the V1.4c diff and the full `v0.1.2..HEAD` release surface; **all** Critical and Important findings (exact-key alias matching, hardened MCP deferral rejecting dangerous `env`/`--db`/`--log`/`--session` overrides, JSON-RPC response/ID/schema-lock hardening in `MCPMessageInterceptor`, `O_NOFOLLOW` + `S_ISREG` + `fchmod 0600` across state/audit/OAuth lock files, link-local/metadata IP blocking, atomic `wrap`/`unwrap` writes, `shlex.split` hook markers, Claude Code `PostToolUse` `tool_response`/`tool_output` & MCP embedded resource extraction, `classifiers.py` fail-closed leaf caps, MySQL `#` comment dual-pass scanning, `mcp_config.py`/`python_ast.py` `1 MiB`/symlink bounds, `remote_proxy.py` backslash/`Semaphore(64)` bounds, `approve`/`session reset` audit prechecks, and Markdown/Mermaid escaping) were fixed via TDD.
+
 ## Codebase Architecture Map
 
-**Total:** **16,597 LOC** (`src/taintseal/`, `action/`, `scripts/`) · **12,421 LOC** (`tests/`, **301 passed**)
+**Total:** **19,638 LOC** (`src/taintseal/`, `action/`, `scripts/`) · **15,466 LOC** (`tests/`, **332 passed**)
 
 | Layer | Module | LOC | Responsibility |
 | :--- | :--- | ---: | :--- |
 | Core Engine | `src/taintseal/engine.py` | 846 | Deterministic `R1`–`R4` & hard-deny `R3-VALUE` IFC engine |
-| Value Taint | `src/taintseal/value_taint.py` | 846 | Secret/confidential extraction, salted `BLAKE2s` fingerprints, multi-view decoding |
-| Anti-Bypass Parsers | `src/taintseal/parsers.py` | 1,657 | Pure-stdlib POSIX Shell/LOLBin & SQL lexical state machines (fail-closed) |
-| Classifiers | `src/taintseal/classifiers.py` | 452 | Argument-conditional rules & scoped recursive `_iter_arg_strings` |
-| State & Audit | `src/taintseal/state.py`, `audit.py` | 617 / 114 | SQLite WAL cross-process taint store (`0600`) & SHA-256 hash-chained `audit.jsonl` |
+| Value Taint | `src/taintseal/value_taint.py` | 865 | Secret/confidential extraction, salted `BLAKE2s` fingerprints, multi-view decoding |
+| Anti-Bypass Parsers | `src/taintseal/parsers.py` | 1,682 | Pure-stdlib POSIX Shell/LOLBin & SQL lexical state machines (fail-closed) |
+| Classifiers | `src/taintseal/classifiers.py` | 462 | Argument-conditional rules & scoped recursive `_iter_arg_strings` |
+| State & Audit | `src/taintseal/state.py`, `audit.py` | 640 / 132 | SQLite WAL cross-process taint store (`0600`) & SHA-256 hash-chained `audit.jsonl` |
 | Models / Policy / Presets | `models.py`, `policy.py`, `presets.py` | 335 / 54 / 335 | Lattice models, YAML policy/lockfile loader, 11 built-in MCP presets |
-| Runtime Surfaces | `proxy.py`, `remote_proxy.py`, `hooks/claude_code.py`, `sdk.py` | 509 / 1,075 / 242 / 211 | Shared `MCPMessageInterceptor`, async `stdio` proxy, pure-stdlib remote HTTP/SSE proxy, Claude Code hooks, Python SDK |
-| CLI & CI | `cli.py`, `action/pr_comment.py`, `scripts/benchmark_repos.py` | 517 / 199 / 68 | CLI surface (incl. `proxy-remote`), pure-static PR blast-radius diff, repo benchmark harness |
-| Static Scanners | `scanner/ts_js_scanner.py` | 5,457 | Pure-stdlib 4-pass TS/JS MCP & Agent scanner (refactor candidate in V1.4) |
-| Static Scanners | `scanner/python_ast.py`, `mcp_config.py` | 1,600 / 667 | Two-pass Python AST 2-hop cross-module scanner & MCP/IDE config discovery |
-| Graph & Init | `scanner/graph.py`, `scanner/init_gen.py` | 265 / 484 | Capability graph, `TS001`–`TS003`, SARIF/Mermaid, lossless `wrap`/`unwrap`, starter policy & lockfile |
+| Runtime Surfaces | `proxy.py`, `remote_proxy.py`, `oauth.py`, `sdk.py` | 524 / 1,288 / 1,217 / 211 | Shared `MCPMessageInterceptor`, async `stdio` & pure-stdlib remote HTTP/SSE proxies, OAuth 2.1 PKCE, Python SDK |
+| Multi-Host Hooks | `hooks/{_common,claude_code,cursor,codex}.py` | 432 / 151 / 153 / 142 | Shared hardened hook kernel + Claude Code, Cursor, and OpenAI Codex CLI native hooks |
+| CLI & CI | `cli.py`, `action/pr_comment.py`, `scripts/benchmark_repos.py` | 985 / 199 / 68 | CLI surface (incl. `proxy-remote`, `auth`, `hook`), pure-static PR blast-radius diff, repo benchmark harness |
+| Static Scanners | `scanner/ts_js_scanner.py` | 5,457 | Pure-stdlib 4-pass TS/JS MCP & Agent scanner (refactor candidate in V1.5) |
+| Static Scanners | `scanner/python_ast.py`, `mcp_config.py` | 1,615 / 745 | Two-pass Python AST 2-hop cross-module scanner & MCP/IDE config discovery |
+| Graph & Init | `scanner/graph.py`, `scanner/init_gen.py` | 278 / 758 | Capability graph, `TS001`–`TS003`, SARIF/Mermaid, lossless `wrap`/`unwrap`, starter policy & lockfile |
 
 ## Key References
 - Overview & CLI Reference: `README.md`
@@ -189,8 +196,9 @@
 4. **V1.4 Candidate Priorities**:
    - **Completed on `main` — V1.4a Remote MCP Runtime Proxy (`Streamable HTTP / Legacy HTTP+SSE`)**: zero-daemon direct `stdio`↔HTTP/SSE `taintseal proxy-remote` sharing `MCPMessageInterceptor` with `MCPStdioProxy` (local loopback proxy rejected to preserve RFC 8707 OAuth compatibility and zero daemon/port surface).
    - **Completed on `main` — V1.4b Pure-Stdlib MCP OAuth 2.1 PKCE**: RFC 9728 / 8414 / OIDC / 8707 `resource` / 7591 DCR + mandatory `S256` PKCE, lazy `0600` cross-process `flock` atomic token store (`O_NOFOLLOW`), single coalesced silent refresh in `MCPRemoteProxy` (Detail A: fail-closed guidance, zero browser popup), `taintseal auth login|status|logout`, smart `wrap --include-remote-oauth` / cached-login auto-wrap (Detail B: lossless `unwrap`), strict Hook deferral checks, and AST TLS/stdlib guardrail. Gate 2 adversarial review (2 Critical + 7 Important) resolved via RED→GREEN TDD.
-   - **P1 — Multi-Host Native Hooks**: extend thin native hook adapters beyond Claude Code (e.g., Cursor / Codex CLI) sharing the same SQLite WAL taint store and policy engine.
+   - **Completed on `main` — V1.4c Multi-Host Native Hooks & `v0.2.0` Security Audit (`8f8941e`, `fa89573`)**: hardened shared hook kernel (`hooks/_common.py`), native **Cursor** (`.cursor/hooks.json`, `failClosed: true`) and **OpenAI Codex CLI** (`.codex/hooks.json`, `tool_output` → `R3-VALUE`) adapters, `hook cursor|codex`, `wrap/unwrap --cursor --codex`, V1.4b minors #10–#16, and all Critical/Important findings from two independent release security audits resolved via TDD.
    - **P2 — Scanner Maintainability & Recall**: modularize `src/taintseal/scanner/ts_js_scanner.py` (5,457 LOC) into a `scanner/ts_js/` subpackage while keeping `scan_ts_js_repo` backward-compatible, and add dynamic array-loop registration recall (`tools.forEach((t) => server.tool(...))`, e.g., `mcp-server-browserbase`).
+   - **Backlog (non-blocking minors from `v0.2.0` audit)**: DNS-rebinding/IP-pinning inside `http.client`, Codex `.codex/config.toml` MCP shadowing check, `python -m` stdlib heuristic in `parsers.py`, `sdk.py` `reset_untrusted_on_new_turn`, `ts_` token entropy bump (`token_hex(4)` → `token_hex(8)`), `TS003` stdio command redaction, and GitHub workflow SHA-pinning.
 5. **Medium- & Long-Term Roadmap (`V1.5` → `V2.0` → Ecosystem)**:
    - **V1.5 — Team Governance & Polyglot Static Depth**: reusable versioned policy packs (`extends` inheritance for financial/ops/read-only baselines), Go/Rust MCP static scanners, and deeper CI/CD integrations (`pre-commit`, GitLab CI, GitHub Code Scanning).
    - **V2.0 — Next-Generation Deterministic IFC Core**: cross-file / cross-tool indirect file-drop taint relay (e.g., tool A reads `.env` -> writes `/tmp/notes.txt` -> tool B reads -> tool C exfiltrates), Multi-Agent / Subagent `Confidentiality × Integrity` propagation across orchestration boundaries, and expanding the public adversarial bypass benchmark from 79 to 200+ cases.
@@ -201,10 +209,10 @@
 
 ## 中文
 
-**最后更新：** 2026-12-30  
+**最后更新：** 2026-12-31  
 **分支：** `main`  
 **远端：** `https://github.com/xoneman/taintseal`（公开仓库）  
-**测试套件：** `.venv/bin/python -m pytest -v` → **317 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **19** 条、`tests/test_remote_wrap_hook.py` **8** 条、`tests/test_oauth.py` **6** 条、`tests/test_cli_wrap_init.py` **12** 条）
+**测试套件：** `.venv/bin/python -m pytest -v` → **332 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **20** 条、`tests/test_remote_wrap_hook.py` **10** 条、`tests/test_oauth.py` **7** 条、`tests/test_cli_wrap_init.py` **14** 条、`tests/test_hooks_multi_host.py` **3** 条、`tests/test_audit_v0_2_0_fixes.py` **6** 条、`tests/test_github_action.py` **11** 条）
 
 ### 已完成里程碑
 
@@ -321,23 +329,30 @@
 | **AC6** | 文档、双模式测试与 CI | `.venv/bin/python -m pytest -v` 与 `.venv/bin/pytest -q`（**301 passed**）；demo/CLI 冒烟通过；CI 待推送 | PASS（本地） |
 | **AC7** | 两头闸门审查 | 已完成全分支只读红队对抗审查，全部 2 项 Critical 与 8 项 Important 均已按 RED→GREEN TDD 修复并复测 | PASS |
 
+#### V1.4c 多宿主原生 Hook 与 `v0.2.0` 独立安全审计 — 已合入 `main`（`8f8941e`）
+- **加固共享 Hook 内核（`src/taintseal/hooks/_common.py`，`6b53741`）**：从 `claude_code.py` 抽出共享的 MCP 去重、别名解析与策略评估生命周期逻辑。
+- **Cursor 与 OpenAI Codex CLI 原生 Hook（`57f14c0`、`556b6f9`）**：新增 `src/taintseal/hooks/cursor.py`（`taintseal hook cursor`，`.cursor/hooks.json` 默认 `failClosed: true` 并兼容 legacy Shell/文件/MCP 事件）与 `src/taintseal/hooks/codex.py`（`taintseal hook codex`，`.codex/hooks.json` 默认 `".*"` matcher 与 `tool_output` → `R3-VALUE` 捕获），以及 `taintseal wrap/unwrap --cursor --codex`（按宿主自动选用 `ide:claude-code` / `ide:cursor` / `ide:codex` 默认 Profile）。
+- **关闭 V1.4b 遗留 minor #10–#16（`9109606`）**：补齐原始 `resource_metadata` userinfo 校验、严格 `_validate_record_fields`、`_sanitize_error_code`、`_validate_token_store_option`、回调重复参数拒收，并在 `tests/test_github_action.py` 加固共享 `_assert_stdlib_and_tls_safety` AST 门禁。
+- **两轮独立发布安全审计修复（`fa89573`，`tests/test_audit_v0_2_0_fixes.py`）**：两位独立审计员分别审查了 V1.4c 变更与全量 `v0.1.2..HEAD` 发布面；**全部** Critical 与 Important 项（精确键别名匹配、加固 MCP 去重拒绝危险 `env`/`--db`/`--log`/`--session` 覆盖、`MCPMessageInterceptor` 响应/ID/Schema 锁加固、`state.db`/`audit.jsonl`/OAuth 锁文件 `O_NOFOLLOW` + `S_ISREG` + `fchmod 0600`、链路本地/元数据 IP 阻断、`wrap`/`unwrap` 原子写入、`shlex.split` Hook 标识、Claude Code `PostToolUse` `tool_response`/`tool_output` 与 MCP 内嵌资源提取、`classifiers.py` 截断 Fail-Closed、MySQL `#` 注释双遍扫描、`mcp_config.py`/`python_ast.py` `1 MiB` 与越界符号链接防护、`remote_proxy.py` 反斜杠与 `Semaphore(64)` 限流、`approve`/`session reset` 审计预校验及 Markdown/Mermaid 转义）均已按 TDD 修复。
+
 ### 代码库架构地图
 
-**总计：** **16,597 行**（`src/taintseal/`、`action/`、`scripts/`）· **12,421 行**（`tests/`，**301 passed**）
+**总计：** **19,638 行**（`src/taintseal/`、`action/`、`scripts/`）· **15,466 行**（`tests/`，**332 passed**）
 
 | 分层 | 模块 | 行数 | 职责 |
 | :--- | :--- | ---: | :--- |
 | 核心引擎 | `src/taintseal/engine.py` | 846 | 确定性 `R1`–`R4` 与硬拒绝 `R3-VALUE` IFC 策略引擎 |
-| 值级污点 | `src/taintseal/value_taint.py` | 846 | 密钥/机密提取、加盐 `BLAKE2s` 指纹、多视图解码匹配 |
-| 防绕过解析器 | `src/taintseal/parsers.py` | 1,657 | 纯 stdlib POSIX Shell/LOLBin 与 SQL 词法状态机（Fail-Closed） |
-| 分类器 | `src/taintseal/classifiers.py` | 452 | 参数条件化规则与受限递归 `_iter_arg_strings` |
-| 状态与审计 | `src/taintseal/state.py`、`audit.py` | 617 / 114 | SQLite WAL 跨进程污点库（`0600`）与 SHA-256 哈希链 `audit.jsonl` |
+| 值级污点 | `src/taintseal/value_taint.py` | 865 | 密钥/机密提取、加盐 `BLAKE2s` 指纹、多视图解码匹配 |
+| 防绕过解析器 | `src/taintseal/parsers.py` | 1,682 | 纯 stdlib POSIX Shell/LOLBin 与 SQL 词法状态机（Fail-Closed） |
+| 分类器 | `src/taintseal/classifiers.py` | 462 | 参数条件化规则与受限递归 `_iter_arg_strings` |
+| 状态与审计 | `src/taintseal/state.py`、`audit.py` | 640 / 132 | SQLite WAL 跨进程污点库（`0600`）与 SHA-256 哈希链 `audit.jsonl` |
 | 模型 / 策略 / Preset | `models.py`、`policy.py`、`presets.py` | 335 / 54 / 335 | 污点格模型、YAML 策略与锁文件加载、11 个内置 MCP Preset |
-| 运行时接入面 | `proxy.py`、`remote_proxy.py`、`hooks/claude_code.py`、`sdk.py` | 509 / 1,075 / 242 / 211 | 共享 `MCPMessageInterceptor`、异步 `stdio` 代理、纯 stdlib 远程 HTTP/SSE 代理、Claude Code Hook、Python SDK |
-| CLI 与 CI | `cli.py`、`action/pr_comment.py`、`scripts/benchmark_repos.py` | 517 / 199 / 68 | CLI 入口（含 `proxy-remote`）、纯静态 PR 爆炸半径 Diff、开源仓库基准脚本 |
-| 静态扫描器 | `scanner/ts_js_scanner.py` | 5,457 | 纯 stdlib 4 遍 TS/JS MCP 与 Agent 扫描器（V1.4 拆分候选） |
-| 静态扫描器 | `scanner/python_ast.py`、`mcp_config.py` | 1,600 / 667 | Python AST 两遍 2 跳跨模块扫描器与 MCP/IDE 配置发现 |
-| 图与初始化 | `scanner/graph.py`、`scanner/init_gen.py` | 265 / 484 | 能力图、`TS001`–`TS003`、SARIF/Mermaid、无损 `wrap`/`unwrap`、初始策略与锁文件 |
+| 运行时接入面 | `proxy.py`、`remote_proxy.py`、`oauth.py`、`sdk.py` | 524 / 1,288 / 1,217 / 211 | 共享 `MCPMessageInterceptor`、异步 `stdio` 与纯 stdlib 远程 HTTP/SSE 代理、OAuth 2.1 PKCE、Python SDK |
+| 多宿主 Hook | `hooks/{_common,claude_code,cursor,codex}.py` | 432 / 151 / 153 / 142 | 共享加固 Hook 内核 + Claude Code、Cursor 与 OpenAI Codex CLI 原生 Hook |
+| CLI 与 CI | `cli.py`、`action/pr_comment.py`、`scripts/benchmark_repos.py` | 985 / 199 / 68 | CLI 入口（含 `proxy-remote`、`auth`、`hook`）、纯静态 PR 爆炸半径 Diff、开源仓库基准脚本 |
+| 静态扫描器 | `scanner/ts_js_scanner.py` | 5,457 | 纯 stdlib 4 遍 TS/JS MCP 与 Agent 扫描器（V1.5 拆分候选） |
+| 静态扫描器 | `scanner/python_ast.py`、`mcp_config.py` | 1,615 / 745 | Python AST 两遍 2 跳跨模块扫描器与 MCP/IDE 配置发现 |
+| 图与初始化 | `scanner/graph.py`、`scanner/init_gen.py` | 278 / 758 | 能力图、`TS001`–`TS003`、SARIF/Mermaid、无损 `wrap`/`unwrap`、初始策略与锁文件 |
 
 ### 关键参考
 - 项目总览与 CLI 速查：`README.md`
@@ -352,8 +367,9 @@
 4. **V1.4 候选优先级**：
    - **已在 `main` 完成 — V1.4a 远程 MCP 运行时代理（`Streamable HTTP / Legacy HTTP+SSE`）**：零守护进程 `stdio`↔HTTP/SSE 直连代理 `taintseal proxy-remote`，与 `MCPStdioProxy` 共享 `MCPMessageInterceptor`（放弃本地回环代理方案以兼容 RFC 8707 OAuth 且零监听端口）。
    - **已在 `main` 完成 — V1.4b 纯 stdlib MCP OAuth 2.1 PKCE**：RFC 9728 / 8414 / OIDC / 8707 `resource` / 7591 动态注册 + 强制 `S256` PKCE、惰性 `0600` 跨进程 `flock` 原子令牌库（`O_NOFOLLOW`）、`MCPRemoteProxy` 并发合并单次静默刷新（细节 A：Fail-Closed 引导、后台零弹窗）、`taintseal auth login|status|logout`、智能 `wrap --include-remote-oauth` 与已登录自动包装（细节 B：无损 `unwrap`）、严格 Hook 校验与 AST TLS/stdlib 门禁。Gate 2 对抗审查全部 2 项 Critical 与 7 项 Important 已按 RED→GREEN TDD 修复。
-   - **P1 — 多宿主原生 Hook**：在 Claude Code 之外扩展轻量原生 Hook 适配器（如 Cursor / Codex CLI），共享同一份 SQLite WAL 污点存储与策略引擎。
+   - **已在 `main` 完成 — V1.4c 多宿主原生 Hook 与 `v0.2.0` 安全审计（`8f8941e`、`fa89573`）**：加固共享 Hook 内核（`hooks/_common.py`），新增 **Cursor**（`.cursor/hooks.json`，`failClosed: true`）与 **OpenAI Codex CLI**（`.codex/hooks.json`，`tool_output` → `R3-VALUE`）原生适配器、`hook cursor|codex`、`wrap/unwrap --cursor --codex`、V1.4b 遗留 minor #10–#16 及两轮独立安全审计全部 Critical/Important 修复。
    - **P2 — 扫描器可维护性与召回**：将 `src/taintseal/scanner/ts_js_scanner.py`（5,457 行）拆分为 `scanner/ts_js/` 子包（保持 `scan_ts_js_repo` 向后兼容），并补齐动态数组循环注册召回（`tools.forEach((t) => server.tool(...))`，如 `mcp-server-browserbase`）。
+   - **后续非阻塞 Minor Backlog（来自 `v0.2.0` 审计）**：`http.client` 内部 DNS-rebinding/IP pinning、Codex `.codex/config.toml` MCP 影子覆盖检测、`parsers.py` `python -m` 标准库启发式、`sdk.py` `reset_untrusted_on_new_turn`、`ts_` 令牌熵提升（`token_hex(4)` → `token_hex(8)`）、`TS003` stdio 命令脱敏及工作流 Action SHA 固定。
 5. **中长期演进路线（`V1.5` → `V2.0` → 生态分层）**：
    - **V1.5 — 团队治理与多语言纵深**：可复用版本化策略包（`extends` 继承，覆盖金融/运维/只读等最小权限基线）、Go/Rust MCP 静态扫描器，以及更顺滑的 CI/CD 集成（`pre-commit`、GitLab CI、GitHub Code Scanning）。
    - **V2.0 — 下一代确定性 IFC 内核**：跨文件/跨工具“落盘接力”污点追踪（如工具 A 读 `.env` → 写 `/tmp/notes.txt` → 工具 B 读 → 工具 C 外发）、Multi-Agent / Subagent 编排边界的 `Confidentiality × Integrity` 标签传递与隔离，以及将公开对抗绕过基准集从 79 条扩充至 200+ 条。

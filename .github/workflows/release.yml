@@ -42,7 +42,11 @@ jobs:
         run: |
           python -m venv /tmp/taintseal-smoke
           /tmp/taintseal-smoke/bin/pip install dist/*.whl
+          /tmp/taintseal-smoke/bin/taintseal --version
+          /tmp/taintseal-smoke/bin/python -m taintseal --version
           /tmp/taintseal-smoke/bin/taintseal --help > /dev/null
+          /tmp/taintseal-smoke/bin/taintseal auth --help > /dev/null
+          /tmp/taintseal-smoke/bin/taintseal hook --help > /dev/null
           /tmp/taintseal-smoke/bin/taintseal scan examples/cross_server_trifecta_demo --json > /dev/null
           rm -rf /tmp/taintseal-smoke
 

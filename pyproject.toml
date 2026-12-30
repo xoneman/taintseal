@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "taintseal"
-version = "0.1.2"
+version = "0.2.0"
 description = "Deterministic Information-Flow Control (IFC) scanner, policy engine, and runtime guard for AI agents and MCP toolchains."
 readme = "README.md"
 license = "Apache-2.0"
@@ -20,6 +20,8 @@ keywords = [
     "ai-agents",
     "prompt-injection",
     "claude-code",
+    "cursor",
+    "codex",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
