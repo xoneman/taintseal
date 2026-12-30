@@ -19,6 +19,8 @@ from taintseal import __version__
 from taintseal.audit import AuditLogger, compute_args_digest, verify_audit_log
 from taintseal.engine import PolicyEngine
 from taintseal.hooks.claude_code import run_claude_code_hook_stdio
+from taintseal.hooks.codex import run_codex_hook_stdio
+from taintseal.hooks.cursor import run_cursor_hook_stdio
 from taintseal.models import AuditEntry, DecisionAction
 from taintseal.oauth import (
     OAuthError,
@@ -51,7 +53,11 @@ from taintseal.scanner.mcp_config import ScanWarning
 from taintseal.scanner.init_gen import (
     generate_starter_policy_and_lock,
     install_claude_code_hooks,
+    install_codex_hooks,
+    install_cursor_hooks,
     uninstall_claude_code_hooks,
+    uninstall_codex_hooks,
+    uninstall_cursor_hooks,
     unwrap_mcp_config,
     wrap_mcp_config,
 )
@@ -207,8 +213,14 @@ def cmd_init(
 def cmd_wrap(
     mcp: Optional[Path] = typer.Option(None, "--mcp", help="Path to .mcp.json to wrap."),
     claude_code: Optional[Path] = typer.Option(None, "--claude-code", help="Path to .claude/settings.json."),
+    cursor: Optional[Path] = typer.Option(None, "--cursor", help="Path to .cursor/hooks.json."),
+    codex: Optional[Path] = typer.Option(None, "--codex", help="Path to .codex/hooks.json."),
     policy: Path = typer.Option(Path("agent-policy.yaml"), "--policy", help="Path to agent-policy.yaml."),
-    profile: str = typer.Option("ide:claude-code", "--profile", help="Policy profile name."),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Policy profile override (defaults to ide:claude-code / ide:cursor / ide:codex per host).",
+    ),
     include_remote_no_auth: bool = typer.Option(
         False,
         "--include-remote-no-auth",
@@ -225,9 +237,9 @@ def cmd_wrap(
         help="Custom OAuth token store path (read-only check for auto-wrapping logged-in remotes).",
     ),
 ) -> None:
-    """Idempotently wrap MCP configs and/or install Claude Code native hooks."""
-    if mcp is None and claude_code is None:
-        typer.echo("Error: specify at least one of --mcp or --claude-code.", err=True)
+    """Idempotently wrap MCP configs and/or install Claude Code, Cursor, or Codex CLI native hooks."""
+    if mcp is None and claude_code is None and cursor is None and codex is None:
+        typer.echo("Error: specify at least one of --mcp, --claude-code, --cursor, or --codex.", err=True)
         raise typer.Exit(code=1)
     if mcp is not None:
         if not mcp.exists():
@@ -238,7 +250,7 @@ def cmd_wrap(
             wrap_mcp_config(
                 mcp,
                 policy,
-                profile=profile,
+                profile=profile or "ide:claude-code",
                 include_remote_no_auth=include_remote_no_auth,
                 include_remote_oauth=include_remote_oauth,
                 token_store=token_store,
@@ -252,23 +264,38 @@ def cmd_wrap(
             joined = ", ".join(skipped_remote)
             console.print(
                 f"[yellow]Skipped remote MCP server(s) without static headers:[/yellow] {joined}. "
-                "Left untouched to preserve native host OAuth login (Claude Code hooks remain active). "
+                "Left untouched to preserve native host OAuth login (host hooks remain active). "
                 "Run 'taintseal auth login --url <URL>' first, or re-run with --include-remote-oauth "
                 "(or --include-remote-no-auth) to wrap them explicitly."
             )
-    if claude_code is not None:
-        install_claude_code_hooks(claude_code, policy, profile=profile)
-        console.print(f"Installed Claude Code hooks in {claude_code}.")
+    try:
+        if claude_code is not None:
+            install_claude_code_hooks(claude_code, policy, profile=profile or "ide:claude-code")
+            console.print(f"Installed Claude Code hooks in {claude_code}.")
+        if cursor is not None:
+            install_cursor_hooks(cursor, policy, profile=profile or "ide:cursor")
+            console.print(f"Installed Cursor hooks in {cursor} (preToolUse failClosed=true).")
+        if codex is not None:
+            install_codex_hooks(codex, policy, profile=profile or "ide:codex")
+            console.print(
+                f"Installed Codex CLI hooks in {codex}. "
+                "Run /hooks inside Codex CLI to review and trust the updated hook configuration."
+            )
+    except (ValueError, json.JSONDecodeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
 
 
 @app.command("unwrap")
 def cmd_unwrap(
     mcp: Optional[Path] = typer.Option(None, "--mcp", help="Path to .mcp.json to unwrap."),
     claude_code: Optional[Path] = typer.Option(None, "--claude-code", help="Path to .claude/settings.json."),
+    cursor: Optional[Path] = typer.Option(None, "--cursor", help="Path to .cursor/hooks.json."),
+    codex: Optional[Path] = typer.Option(None, "--codex", help="Path to .codex/hooks.json."),
 ) -> None:
-    """Remove TaintSeal wrappers from MCP configs and Claude Code hooks."""
-    if mcp is None and claude_code is None:
-        typer.echo("Error: specify at least one of --mcp or --claude-code.", err=True)
+    """Remove TaintSeal wrappers from MCP configs and Claude Code, Cursor, or Codex CLI hooks."""
+    if mcp is None and claude_code is None and cursor is None and codex is None:
+        typer.echo("Error: specify at least one of --mcp, --claude-code, --cursor, or --codex.", err=True)
         raise typer.Exit(code=1)
     if mcp is not None and mcp.exists():
         unwrap_mcp_config(mcp)
@@ -276,6 +303,12 @@ def cmd_unwrap(
     if claude_code is not None and claude_code.exists():
         uninstall_claude_code_hooks(claude_code)
         console.print(f"Removed Claude Code hooks from {claude_code}.")
+    if cursor is not None and cursor.exists():
+        uninstall_cursor_hooks(cursor)
+        console.print(f"Removed Cursor hooks from {cursor}.")
+    if codex is not None and codex.exists():
+        uninstall_codex_hooks(codex)
+        console.print(f"Removed Codex CLI hooks from {codex}.")
 
 
 @app.command("proxy", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
@@ -461,9 +494,54 @@ def cmd_hook_claude_code(
     headless: bool = typer.Option(False, "--headless", help="Disable interactive HITL approval tokens (also auto-enabled when CI=true)."),
 ) -> None:
     """Handle Claude Code SessionStart / PreToolUse / PostToolUse JSON hook events."""
+    if not policy.exists():
+        typer.echo(f"Error: policy file not found: {policy}", err=True)
+        raise typer.Exit(code=1)
     engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
     raw = sys.stdin.read()
     rc, output = run_claude_code_hook_stdio(raw, engine, profile=profile)
+    if output:
+        sys.stdout.write(json.dumps(output) + "\n")
+        sys.stdout.flush()
+    raise typer.Exit(code=rc)
+
+
+@hook_app.command("cursor")
+def cmd_hook_cursor(
+    policy: Path = typer.Option(..., "--policy", help="Path to agent-policy.yaml."),
+    profile: str = typer.Option("ide:cursor", "--profile", help="Policy profile name."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Custom SQLite state DB path."),
+    log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
+    headless: bool = typer.Option(False, "--headless", help="Disable interactive HITL approval tokens (also auto-enabled when CI=true)."),
+) -> None:
+    """Handle Cursor sessionStart / preToolUse / postToolUse (+ legacy) JSON hook events."""
+    if not policy.exists():
+        typer.echo(f"Error: policy file not found: {policy}", err=True)
+        raise typer.Exit(code=1)
+    engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
+    raw = sys.stdin.read()
+    rc, output = run_cursor_hook_stdio(raw, engine, profile=profile)
+    if output:
+        sys.stdout.write(json.dumps(output) + "\n")
+        sys.stdout.flush()
+    raise typer.Exit(code=rc)
+
+
+@hook_app.command("codex")
+def cmd_hook_codex(
+    policy: Path = typer.Option(..., "--policy", help="Path to agent-policy.yaml."),
+    profile: str = typer.Option("ide:codex", "--profile", help="Policy profile name."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Custom SQLite state DB path."),
+    log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
+    headless: bool = typer.Option(False, "--headless", help="Disable interactive HITL approval tokens (also auto-enabled when CI=true)."),
+) -> None:
+    """Handle OpenAI Codex CLI SessionStart / PreToolUse / PostToolUse JSON hook events."""
+    if not policy.exists():
+        typer.echo(f"Error: policy file not found: {policy}", err=True)
+        raise typer.Exit(code=1)
+    engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
+    raw = sys.stdin.read()
+    rc, output = run_codex_hook_stdio(raw, engine, profile=profile)
     if output:
         sys.stdout.write(json.dumps(output) + "\n")
         sys.stdout.flush()
