@@ -31,9 +31,21 @@ def _parse_tool_name(raw_name: str) -> tuple[str, str]:
     return parse_mcp_tool_name(raw_name)
 
 
-def _is_mcp_server_wrapped(workspace_root: Path, server_name: str) -> bool:
+def _is_mcp_server_wrapped(
+    workspace_root: Path,
+    server_name: str,
+    *,
+    expected_policy: Path | None = None,
+    expected_profile: str | None = None,
+) -> bool:
     """Return True if workspace .mcp.json wraps server_name with strictly valid proxy or proxy-remote."""
-    return is_mcp_server_wrapped(workspace_root, server_name, config_candidates=(workspace_root / ".mcp.json",))
+    return is_mcp_server_wrapped(
+        workspace_root,
+        server_name,
+        config_candidates=(workspace_root / ".mcp.json",),
+        expected_policy=expected_policy,
+        expected_profile=expected_profile,
+    )
 
 
 def _pre_tool_response(permission_decision: str, reason: str) -> dict[str, Any]:
@@ -46,10 +58,20 @@ def _pre_tool_response(permission_decision: str, reason: str) -> dict[str, Any]:
     }
 
 
+def _extract_result_meta(payload: dict[str, Any]) -> Any:
+    for key in ("tool_response", "tool_output"):
+        val = payload.get(key)
+        if val not in (None, ""):
+            return val
+    return None
+
+
 def handle_claude_code_hook(
     payload: dict[str, Any],
     engine: PolicyEngine,
     profile: str = "ide:claude-code",
+    *,
+    policy_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Handle one Claude Code hook event and return (exit_code, json_output)."""
     event = str(payload.get("hook_event_name", ""))
@@ -60,14 +82,23 @@ def handle_claude_code_hook(
         return 0, {}
 
     raw_tool = str(payload.get("tool_name", ""))
-    tool_input = payload.get("tool_input") or {}
-    if not isinstance(tool_input, dict):
-        tool_input = {}
+    raw_input = payload.get("tool_input")
+    if event == "PreToolUse" and raw_input is not None and not isinstance(raw_input, dict):
+        if engine.policy.defaults.mode == "enforce":
+            return 0, _pre_tool_response("deny", "[TaintSeal] Hook tool_input must be a JSON object (fail-closed).")
+        tool_input: dict[str, Any] = {}
+    else:
+        tool_input = raw_input if isinstance(raw_input, dict) else {}
     server, tool = _parse_tool_name(raw_tool)
 
     if event == "PreToolUse":
         # Avoid double-consuming one-time HITL approval tokens when MCP proxy already wraps this server.
-        if server != "native" and _is_mcp_server_wrapped(engine.workspace_root, server):
+        if server != "native" and _is_mcp_server_wrapped(
+            engine.workspace_root,
+            server,
+            expected_policy=policy_path,
+            expected_profile=profile,
+        ):
             return 0, _pre_tool_response(
                 "allow",
                 f"Deferred enforcement for wrapped MCP server '{server}' to TaintSeal MCP proxy.",
@@ -91,6 +122,7 @@ def handle_claude_code_hook(
             server=server,
             tool=tool,
             arguments=tool_input,
+            result_meta=_extract_result_meta(payload),
             active_pid=None,
         )
         return 0, {}
@@ -102,11 +134,13 @@ def run_claude_code_hook_stdio(
     raw_stdin: str,
     engine: PolicyEngine,
     profile: str = "ide:claude-code",
+    *,
+    policy_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Parse raw JSON stdin for a Claude Code hook invocation, failing closed on malformed input in enforce mode."""
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         if engine.policy.defaults.mode == "enforce":
             return 0, _pre_tool_response("deny", f"[TaintSeal] Malformed hook JSON payload (fail-closed): {exc}")
         return 0, {}
@@ -114,4 +148,4 @@ def run_claude_code_hook_stdio(
         if engine.policy.defaults.mode == "enforce":
             return 0, _pre_tool_response("deny", "[TaintSeal] Hook payload must be a JSON object (fail-closed).")
         return 0, {}
-    return handle_claude_code_hook(payload, engine, profile=profile)
+    return handle_claude_code_hook(payload, engine, profile=profile, policy_path=policy_path)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from taintseal.engine import PolicyEngine
@@ -44,32 +45,41 @@ def _cursor_deny(reason: str) -> dict[str, Any]:
 
 def _extract_result_meta(payload: dict[str, Any]) -> Any:
     for key in ("tool_response", "tool_output", "result", "output", "stdout"):
-        if key in payload and payload[key] is not None:
-            return payload[key]
+        val = payload.get(key)
+        if val not in (None, ""):
+            return val
     return None
 
 
-def _extract_call(payload: dict[str, Any], event: str) -> tuple[str, str, dict[str, Any]]:
+def _extract_call(payload: dict[str, Any], event: str) -> tuple[str, str, dict[str, Any], bool]:
+    """Return (server, raw_tool, tool_input, input_invalid)."""
+    raw_input = payload.get("tool_input")
     if event in ("beforeShellExecution", "afterShellExecution"):
         raw_cmd = payload.get("command")
-        tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-        if isinstance(raw_cmd, str) and "command" not in tool_input:
-            tool_input = {**tool_input, "command": raw_cmd}
-        return "native", "Shell", tool_input
+        if raw_input is not None and not isinstance(raw_input, dict):
+            return "native", "Shell", {}, True
+        tool_input = dict(raw_input) if isinstance(raw_input, dict) else {}
+        # Always prefer top-level Cursor 'command' so tool_input.command cannot shadow it.
+        if isinstance(raw_cmd, str):
+            tool_input["command"] = raw_cmd
+        return "native", "Shell", tool_input, False
 
     raw_tool = str(payload.get("tool_name", ""))
     explicit_server = payload.get("mcp_server_name") if isinstance(payload.get("mcp_server_name"), str) else None
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
-        tool_input = {}
+    if raw_input is not None and not isinstance(raw_input, dict):
+        server, tool = parse_mcp_tool_name(raw_tool, explicit_server=explicit_server)
+        return server, tool, {}, True
+    tool_input = raw_input if isinstance(raw_input, dict) else {}
     server, tool = parse_mcp_tool_name(raw_tool, explicit_server=explicit_server)
-    return server, tool, tool_input
+    return server, tool, tool_input, False
 
 
 def handle_cursor_hook(
     payload: dict[str, Any],
     engine: PolicyEngine,
     profile: str = "ide:cursor",
+    *,
+    policy_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Handle one Cursor hook event and return (exit_code=0, cursor_json_output)."""
     event = str(payload.get("hook_event_name", ""))
@@ -82,12 +92,20 @@ def handle_cursor_hook(
     if event not in _PRE_EVENTS and event not in _POST_EVENTS:
         return 0, {}
 
-    server, raw_tool, tool_input = _extract_call(payload, event)
+    server, raw_tool, tool_input, input_invalid = _extract_call(payload, event)
+    if event in _PRE_EVENTS and input_invalid and engine.policy.defaults.mode == "enforce":
+        return 0, _cursor_deny("[TaintSeal] Cursor hook tool_input must be a JSON object (fail-closed).")
     tool = resolve_native_tool_alias(engine, profile, server, raw_tool, CURSOR_NATIVE_ALIASES)
 
     if event in _PRE_EVENTS:
         candidates = (engine.workspace_root / ".cursor" / "mcp.json", engine.workspace_root / ".mcp.json")
-        if server != "native" and is_mcp_server_wrapped(engine.workspace_root, server, config_candidates=candidates):
+        if server != "native" and is_mcp_server_wrapped(
+            engine.workspace_root,
+            server,
+            config_candidates=candidates,
+            expected_policy=policy_path,
+            expected_profile=profile,
+        ):
             return 0, _cursor_allow()
         decision = engine.evaluate_tool_call(
             session_key=session_key,
@@ -118,11 +136,13 @@ def run_cursor_hook_stdio(
     raw_stdin: str,
     engine: PolicyEngine,
     profile: str = "ide:cursor",
+    *,
+    policy_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Parse raw JSON stdin for a Cursor hook invocation, failing closed on malformed input in enforce mode."""
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         if engine.policy.defaults.mode == "enforce":
             return 0, _cursor_deny(f"[TaintSeal] Malformed Cursor hook JSON payload (fail-closed): {exc}")
         return 0, {}
@@ -130,4 +150,4 @@ def run_cursor_hook_stdio(
         if engine.policy.defaults.mode == "enforce":
             return 0, _cursor_deny("[TaintSeal] Cursor hook payload must be a JSON object (fail-closed).")
         return 0, {}
-    return handle_cursor_hook(payload, engine, profile=profile)
+    return handle_cursor_hook(payload, engine, profile=profile, policy_path=policy_path)

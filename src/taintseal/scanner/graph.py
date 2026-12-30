@@ -181,22 +181,35 @@ def extract_static_pins(root: Path, profiles: list[DiscoveredProfile]) -> dict[s
     return pins
 
 
+def _esc_mermaid(label: str) -> str:
+    return (
+        label.replace("\r", " ")
+        .replace("\n", " ")
+        .replace('"', "'")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("`", "'")
+    )
+
+
 def render_mermaid(report: ScanReport) -> str:
     """Render a Mermaid flowchart of discovered profiles and Toxic Flow paths."""
     lines = ["flowchart LR"]
     for i, prof in enumerate(report.profiles):
         safe_prof = f"P{i}"
-        lines.append(f'    subgraph {safe_prof}["{prof.name} (score: {report.blast_radius_scores.get(prof.name, 0)})"]')
+        lines.append(
+            f'    subgraph {safe_prof}["{_esc_mermaid(prof.name)} (score: {report.blast_radius_scores.get(prof.name, 0)})"]'
+        )
         for j, tool in enumerate(prof.tools):
             nid = f"{safe_prof}_T{j}"
             tag_label = ", ".join(tool.tags) if tool.tags else "neutral"
-            lines.append(f'        {nid}["{tool.name}<br/>{tag_label}"]')
+            lines.append(f'        {nid}["{_esc_mermaid(tool.name)}<br/>{_esc_mermaid(tag_label)}"]')
         for f in report.findings_for_profile(prof.name):
             if len(f.path_nodes) >= 2:
                 name_to_id = {t.name: f"{safe_prof}_T{j}" for j, t in enumerate(prof.tools)}
                 for a, b in zip(f.path_nodes, f.path_nodes[1:]):
                     if a in name_to_id and b in name_to_id:
-                        lines.append(f"        {name_to_id[a]} -->|{f.rule_id}| {name_to_id[b]}")
+                        lines.append(f"        {name_to_id[a]} -->|{_esc_mermaid(f.rule_id)}| {name_to_id[b]}")
         lines.append("    end")
     return "\n".join(lines)
 

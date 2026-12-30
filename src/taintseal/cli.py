@@ -171,13 +171,13 @@ def cmd_scan(
         table.add_column("Profile")
         table.add_column("Finding")
         for f in report.findings:
-            table.add_row(f.rule_id, f.severity, f.profile, f.message)
+            table.add_row(f.rule_id, f.severity, Text(_strip_ctl(f.profile)), Text(_strip_ctl(f.message)))
         if report.findings:
             console.print(table)
         else:
             console.print(f"[green]Clean:[/green] 0 toxic flows across {len(report.profiles)} profile(s).")
         for w in warnings:
-            console.print(f"[yellow]Warning[/yellow] {w.file}: {w.message}")
+            console.print(Text(f"Warning { _strip_ctl(w.file) }: { _strip_ctl(w.message) }", style="yellow"))
 
     if fail_on:
         threshold = _SEVERITY_RANK.get(fail_on.lower())
@@ -208,6 +208,22 @@ def cmd_init(
     policy_path.write_text(dump_policy_yaml(policy), encoding="utf-8")
     save_lockfile(lock, lock_path)
     console.print(f"Wrote {policy_path} (mode={mode}) and {lock_path} ({len(lock.static_pins)} static pins).")
+
+
+def _strip_ctl(value: str) -> str:
+    return "".join(ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) else " " for ch in value)
+
+
+def _precheck_hook_json_targets(paths: list[Path | None]) -> None:
+    for p in paths:
+        if p is None or not p.exists():
+            continue
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Hook config must be a JSON object: {p}")
+        hooks = raw.get("hooks")
+        if hooks is not None and not isinstance(hooks, dict):
+            raise ValueError(f"Hook config 'hooks' field must be an object: {p}")
 
 
 @app.command("wrap")
@@ -242,11 +258,20 @@ def cmd_wrap(
     if mcp is None and claude_code is None and cursor is None and codex is None:
         typer.echo("Error: specify at least one of --mcp, --claude-code, --cursor, or --codex.", err=True)
         raise typer.Exit(code=1)
+    # Atomic pre-validation phase: verify all target files parse cleanly BEFORE mutating any file or backup.
+    try:
+        if mcp is not None:
+            _validate_token_store_option(token_store)
+            if not mcp.exists():
+                raise ValueError(f"MCP config file not found: {mcp}")
+            mcp_data = json.loads(mcp.read_text(encoding="utf-8"))
+            if not isinstance(mcp_data, dict):
+                raise ValueError(f"MCP config must be a JSON object: {mcp}")
+        _precheck_hook_json_targets([claude_code, cursor, codex])
+    except (ValueError, json.JSONDecodeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
     if mcp is not None:
-        _validate_token_store_option(token_store)
-        if not mcp.exists():
-            typer.echo(f"Error: MCP config file not found: {mcp}", err=True)
-            raise typer.Exit(code=1)
         skipped_remote: list[str] = []
         try:
             wrap_mcp_config(
@@ -258,30 +283,35 @@ def cmd_wrap(
                 token_store=token_store,
                 skipped_remote=skipped_remote,
             )
-        except (ValueError, OAuthError) as exc:
+        except (ValueError, json.JSONDecodeError, OAuthError, OSError) as exc:
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1)
-        console.print(f"Wrapped MCP servers in {mcp}.")
+        console.print(Text(f"Wrapped MCP servers in {mcp}."))
         if skipped_remote:
-            joined = ", ".join(skipped_remote)
+            joined = ", ".join(_strip_ctl(s) for s in skipped_remote)
             console.print(
-                f"[yellow]Skipped remote MCP server(s) without static headers:[/yellow] {joined}. "
-                "Left untouched to preserve native host OAuth login (host hooks remain active). "
-                "Run 'taintseal auth login --url <URL>' first, or re-run with --include-remote-oauth "
-                "(or --include-remote-no-auth) to wrap them explicitly."
+                Text(
+                    f"Skipped remote MCP server(s) without static headers: {joined}. "
+                    "Left untouched to preserve native host OAuth login (host hooks remain active). "
+                    "Run 'taintseal auth login --url <URL>' first, or re-run with --include-remote-oauth "
+                    "(or --include-remote-no-auth) to wrap them explicitly.",
+                    style="yellow",
+                )
             )
     try:
         if claude_code is not None:
             install_claude_code_hooks(claude_code, policy, profile=profile or "ide:claude-code")
-            console.print(f"Installed Claude Code hooks in {claude_code}.")
+            console.print(Text(f"Installed Claude Code hooks in {claude_code}."))
         if cursor is not None:
             install_cursor_hooks(cursor, policy, profile=profile or "ide:cursor")
-            console.print(f"Installed Cursor hooks in {cursor} (preToolUse failClosed=true).")
+            console.print(Text(f"Installed Cursor hooks in {cursor} (preToolUse failClosed=true)."))
         if codex is not None:
             install_codex_hooks(codex, policy, profile=profile or "ide:codex")
             console.print(
-                f"Installed Codex CLI hooks in {codex}. "
-                "Run /hooks inside Codex CLI to review and trust the updated hook configuration."
+                Text(
+                    f"Installed Codex CLI hooks in {codex}. "
+                    "Run /hooks inside Codex CLI to review and trust the updated hook configuration."
+                )
             )
     except (ValueError, json.JSONDecodeError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -299,18 +329,27 @@ def cmd_unwrap(
     if mcp is None and claude_code is None and cursor is None and codex is None:
         typer.echo("Error: specify at least one of --mcp, --claude-code, --cursor, or --codex.", err=True)
         raise typer.Exit(code=1)
-    if mcp is not None and mcp.exists():
-        unwrap_mcp_config(mcp)
-        console.print(f"Unwrapped MCP servers in {mcp}.")
-    if claude_code is not None and claude_code.exists():
-        uninstall_claude_code_hooks(claude_code)
-        console.print(f"Removed Claude Code hooks from {claude_code}.")
-    if cursor is not None and cursor.exists():
-        uninstall_cursor_hooks(cursor)
-        console.print(f"Removed Cursor hooks from {cursor}.")
-    if codex is not None and codex.exists():
-        uninstall_codex_hooks(codex)
-        console.print(f"Removed Codex CLI hooks from {codex}.")
+    try:
+        if mcp is not None and mcp.exists():
+            raw_mcp = json.loads(mcp.read_text(encoding="utf-8"))
+            if not isinstance(raw_mcp, dict):
+                raise ValueError(f"MCP config must be a JSON object: {mcp}")
+        _precheck_hook_json_targets([claude_code, cursor, codex])
+        if mcp is not None and mcp.exists():
+            unwrap_mcp_config(mcp)
+            console.print(Text(f"Unwrapped MCP servers in {mcp}."))
+        if claude_code is not None and claude_code.exists():
+            uninstall_claude_code_hooks(claude_code)
+            console.print(Text(f"Removed Claude Code hooks from {claude_code}."))
+        if cursor is not None and cursor.exists():
+            uninstall_cursor_hooks(cursor)
+            console.print(Text(f"Removed Cursor hooks from {cursor}."))
+        if codex is not None and codex.exists():
+            uninstall_codex_hooks(codex)
+            console.print(Text(f"Removed Codex CLI hooks from {codex}."))
+    except (ValueError, json.JSONDecodeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
 
 
 @app.command("proxy", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
@@ -497,12 +536,20 @@ def cmd_hook_claude_code(
     headless: bool = typer.Option(False, "--headless", help="Disable interactive HITL approval tokens (also auto-enabled when CI=true)."),
 ) -> None:
     """Handle Claude Code SessionStart / PreToolUse / PostToolUse JSON hook events."""
-    if not policy.exists():
+    if not policy.exists() or policy.is_dir():
         typer.echo(f"Error: policy file not found: {policy}", err=True)
-        raise typer.Exit(code=1)
-    engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
-    raw = sys.stdin.read()
-    rc, output = run_claude_code_hook_stdio(raw, engine, profile=profile)
+        raise typer.Exit(code=2)
+    engine: PolicyEngine | None = None
+    try:
+        engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
+        raw = sys.stdin.read()
+        rc, output = run_claude_code_hook_stdio(raw, engine, profile=profile, policy_path=policy)
+    except Exception as exc:
+        typer.echo(f"Error: hook execution failed (fail-closed): {exc}", err=True)
+        raise typer.Exit(code=2)
+    finally:
+        if engine is not None:
+            engine.store.close()
     if output:
         sys.stdout.write(json.dumps(output) + "\n")
         sys.stdout.flush()
@@ -518,12 +565,20 @@ def cmd_hook_cursor(
     headless: bool = typer.Option(False, "--headless", help="Disable interactive HITL approval tokens (also auto-enabled when CI=true)."),
 ) -> None:
     """Handle Cursor sessionStart / preToolUse / postToolUse (+ legacy) JSON hook events."""
-    if not policy.exists():
+    if not policy.exists() or policy.is_dir():
         typer.echo(f"Error: policy file not found: {policy}", err=True)
-        raise typer.Exit(code=1)
-    engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
-    raw = sys.stdin.read()
-    rc, output = run_cursor_hook_stdio(raw, engine, profile=profile)
+        raise typer.Exit(code=2)
+    engine: PolicyEngine | None = None
+    try:
+        engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
+        raw = sys.stdin.read()
+        rc, output = run_cursor_hook_stdio(raw, engine, profile=profile, policy_path=policy)
+    except Exception as exc:
+        typer.echo(f"Error: hook execution failed (fail-closed): {exc}", err=True)
+        raise typer.Exit(code=2)
+    finally:
+        if engine is not None:
+            engine.store.close()
     if output:
         sys.stdout.write(json.dumps(output) + "\n")
         sys.stdout.flush()
@@ -539,12 +594,20 @@ def cmd_hook_codex(
     headless: bool = typer.Option(False, "--headless", help="Disable interactive HITL approval tokens (also auto-enabled when CI=true)."),
 ) -> None:
     """Handle OpenAI Codex CLI SessionStart / PreToolUse / PostToolUse JSON hook events."""
-    if not policy.exists():
+    if not policy.exists() or policy.is_dir():
         typer.echo(f"Error: policy file not found: {policy}", err=True)
-        raise typer.Exit(code=1)
-    engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
-    raw = sys.stdin.read()
-    rc, output = run_codex_hook_stdio(raw, engine, profile=profile)
+        raise typer.Exit(code=2)
+    engine: PolicyEngine | None = None
+    try:
+        engine = _load_engine(policy, db, log, interactive=_is_interactive(headless))
+        raw = sys.stdin.read()
+        rc, output = run_codex_hook_stdio(raw, engine, profile=profile, policy_path=policy)
+    except Exception as exc:
+        typer.echo(f"Error: hook execution failed (fail-closed): {exc}", err=True)
+        raise typer.Exit(code=2)
+    finally:
+        if engine is not None:
+            engine.store.close()
     if output:
         sys.stdout.write(json.dumps(output) + "\n")
         sys.stdout.flush()
@@ -568,32 +631,45 @@ def cmd_approve(
         if not cfg.defaults.declassification.allow_reset_taint:
             console.print("[red]Approval failed:[/red] allow_reset_taint is disabled by policy.")
             raise typer.Exit(code=1)
-    store = SessionStateStore(db or _default_db())
-    audit = AuditLogger(log or _default_log())
+    db_path = db or _default_db()
+    log_path = log or _default_log()
     try:
-        # Reset taint at most once (here, immediately) so retry cannot double-reset later.
-        rec = store.approve_token(token_id, reset_taint=False)
-    except (KeyError, ValueError) as exc:
+        _precheck_audit_log_path(log_path)
+    except (OSError, ValueError) as exc:
         console.print(f"[red]Approval failed:[/red] {exc}")
         raise typer.Exit(code=1)
-    before = store.get_state(rec.session_key)
-    after = store.reset_session(rec.session_key, f"cli-approve:{token_id}") if reset_taint else before
-    audit.append(
-        AuditEntry(
-            timestamp=time.time(),
-            session_key=rec.session_key,
-            profile=rec.profile,
-            server=rec.server,
-            tool=rec.tool,
-            args_digest=rec.args_digest,
-            state_before={"integrity": before.integrity.name, "confidentiality": before.confidentiality.name},
-            state_after={"integrity": after.integrity.name, "confidentiality": after.confidentiality.name},
-            decision=DecisionAction.ALLOW,
-            matched_rule="HITL-approve",
-            reason=f"Approved token {rec.token_id} (reset_taint={reset_taint}).",
+    if not db_path.exists():
+        console.print(f"[red]Approval failed:[/red] state database not found: {db_path}")
+        raise typer.Exit(code=1)
+    store = SessionStateStore(db_path)
+    try:
+        audit = AuditLogger(log_path)
+        try:
+            # Reset taint at most once (here, immediately) so retry cannot double-reset later.
+            rec = store.approve_token(token_id, reset_taint=False)
+        except (KeyError, ValueError) as exc:
+            console.print(f"[red]Approval failed:[/red] {exc}")
+            raise typer.Exit(code=1)
+        before = store.get_state(rec.session_key)
+        after = store.reset_session(rec.session_key, f"cli-approve:{token_id}") if reset_taint else before
+        audit.append(
+            AuditEntry(
+                timestamp=time.time(),
+                session_key=rec.session_key,
+                profile=rec.profile,
+                server=rec.server,
+                tool=rec.tool,
+                args_digest=rec.args_digest,
+                state_before={"integrity": before.integrity.name, "confidentiality": before.confidentiality.name},
+                state_after={"integrity": after.integrity.name, "confidentiality": after.confidentiality.name},
+                decision=DecisionAction.ALLOW,
+                matched_rule="HITL-approve",
+                reason=f"Approved token {rec.token_id} (reset_taint={reset_taint}).",
+            )
         )
-    )
-    console.print(f"Approved token {rec.token_id} for {rec.server}.{rec.tool} (one-time use).")
+        console.print(f"Approved token {rec.token_id} for {rec.server}.{rec.tool} (one-time use).")
+    finally:
+        store.close()
 
 
 @session_app.command("status")
@@ -623,28 +699,37 @@ def cmd_session_reset(
     log: Optional[Path] = typer.Option(None, "--log", help="Custom audit.jsonl path."),
 ) -> None:
     """Reset session taint back to TRUSTED / PUBLIC."""
+    log_path = log or _default_log()
+    try:
+        _precheck_audit_log_path(log_path)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
     store = SessionStateStore(db or _default_db())
-    audit = AuditLogger(log or _default_log())
-    targets = [session] if session else [s.session_key for s in store.list_sessions()]
-    for key in targets:
-        before = store.get_state(key)
-        after = store.reset_session(key, "cli-manual-reset")
-        audit.append(
-            AuditEntry(
-                timestamp=time.time(),
-                session_key=key,
-                profile="system",
-                server="taintseal",
-                tool="session.reset",
-                args_digest=compute_args_digest({"session": key}),
-                state_before={"integrity": before.integrity.name, "confidentiality": before.confidentiality.name},
-                state_after={"integrity": after.integrity.name, "confidentiality": after.confidentiality.name},
-                decision=DecisionAction.ALLOW,
-                matched_rule="session-reset",
-                reason="Manual CLI session taint reset.",
+    try:
+        audit = AuditLogger(log_path)
+        targets = [session] if session else [s.session_key for s in store.list_sessions()]
+        for key in targets:
+            before = store.get_state(key)
+            after = store.reset_session(key, "cli-manual-reset")
+            audit.append(
+                AuditEntry(
+                    timestamp=time.time(),
+                    session_key=key,
+                    profile="system",
+                    server="taintseal",
+                    tool="session.reset",
+                    args_digest=compute_args_digest({"session": key}),
+                    state_before={"integrity": before.integrity.name, "confidentiality": before.confidentiality.name},
+                    state_after={"integrity": after.integrity.name, "confidentiality": after.confidentiality.name},
+                    decision=DecisionAction.ALLOW,
+                    matched_rule="session-reset",
+                    reason="Manual CLI session taint reset.",
+                )
             )
-        )
-    console.print(f"Reset {len(targets)} session(s).")
+        console.print(f"Reset {len(targets)} session(s).")
+    finally:
+        store.close()
 
 
 @audit_app.command("verify")
@@ -785,7 +870,7 @@ def cmd_auth_login(
             pass
         typer.echo(f"Error: failed to write audit log (rolled back login): {exc}", err=True)
         raise typer.Exit(code=1)
-    console.print(f"[green]Authenticated:[/green] {rec.resource} (stored securely with 0600 permissions).")
+    console.print(Text(f"Authenticated: {rec.resource} (stored securely with 0600 permissions).", style="green"))
 
 
 @auth_app.command("status")
@@ -822,9 +907,9 @@ def cmd_auth_status(
     table.add_column("Expired")
     for s in summaries:
         table.add_row(
-            Text(str(s["resource"])),
-            Text(str(s["issuer"])),
-            Text(str(s["client_id"])),
+            Text(_strip_ctl(str(s["resource"]))),
+            Text(_strip_ctl(str(s["issuer"]))),
+            Text(_strip_ctl(str(s["client_id"]))),
             "yes" if s["has_refresh_token"] else "no",
             "yes" if s["expired"] else "no",
         )

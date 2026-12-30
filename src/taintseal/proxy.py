@@ -179,8 +179,11 @@ class MCPMessageInterceptor:
             )
             if decision.action in (DecisionAction.DENY, DecisionAction.REQUIRE_APPROVAL):
                 return InterceptorActions(to_host=[_error_response(msg_id, -32001, decision.reason)])
-            if msg_id is not None:
-                self._pending_requests[msg_id] = ("tools/call", {"name": tool_name, "arguments": arguments})
+            if msg_id is None:
+                return InterceptorActions(
+                    to_host=[_error_response(None, -32600, "[TaintSeal] tools/call requires a non-null JSON-RPC id.")]
+                )
+            self._pending_requests[msg_id] = ("tools/call", {"name": tool_name, "arguments": arguments})
             return InterceptorActions(to_server=[msg])
 
         if method == "resources/read":
@@ -188,19 +191,28 @@ class MCPMessageInterceptor:
             decision = self.engine.evaluate_resource_read(self.session_key, self.profile, self.server_name, uri)
             if decision.action in (DecisionAction.DENY, DecisionAction.REQUIRE_APPROVAL):
                 return InterceptorActions(to_host=[_error_response(msg_id, -32001, decision.reason)])
-            if msg_id is not None:
-                self._pending_requests[msg_id] = ("resources/read", {"uri": uri})
+            if msg_id is None:
+                return InterceptorActions(
+                    to_host=[_error_response(None, -32600, "[TaintSeal] resources/read requires a non-null JSON-RPC id.")]
+                )
+            self._pending_requests[msg_id] = ("resources/read", {"uri": uri})
             return InterceptorActions(to_server=[msg])
 
         if method == "prompts/get":
             prompt_name = str(params.get("name", ""))
-            if msg_id is not None:
-                self._pending_requests[msg_id] = ("prompts/get", {"name": prompt_name})
+            if msg_id is None:
+                return InterceptorActions(
+                    to_host=[_error_response(None, -32600, "[TaintSeal] prompts/get requires a non-null JSON-RPC id.")]
+                )
+            self._pending_requests[msg_id] = ("prompts/get", {"name": prompt_name})
             return InterceptorActions(to_server=[msg])
 
         if method == "tools/list":
-            if msg_id is not None:
-                self._pending_requests[msg_id] = ("tools/list", {})
+            if msg_id is None:
+                return InterceptorActions(
+                    to_host=[_error_response(None, -32600, "[TaintSeal] tools/list requires a non-null JSON-RPC id.")]
+                )
+            self._pending_requests[msg_id] = ("tools/list", {})
             return InterceptorActions(to_server=[msg])
 
         return InterceptorActions(to_server=[msg])
@@ -284,8 +296,9 @@ class MCPMessageInterceptor:
             )
             return InterceptorActions(stderr_logs=[self._schema_lock_reason])
 
-        # Handle tracked host-initiated responses.
-        pending = self._pending_requests.pop(msg_id, None) if msg_id is not None else None
+        # Only match genuine JSON-RPC responses (never server-initiated requests reusing a pending id).
+        is_rpc_response = "method" not in msg and ("result" in msg or "error" in msg)
+        pending = self._pending_requests.pop(msg_id, None) if (msg_id is not None and is_rpc_response) else None
         if pending is not None:
             req_method, req_meta = pending
             result = msg.get("result")
@@ -299,8 +312,10 @@ class MCPMessageInterceptor:
                         self._schema_lock_reason = decision.reason
                         self._schema_verified = False
                         return InterceptorActions(to_host=[_error_response(msg_id, -32001, decision.reason)])
-                    self._schema_lock_reason = None
-                    self._schema_verified = True
+                    # Never let an earlier host tools/list response unlock while an internal recheck is in flight.
+                    if not self._internal_ids:
+                        self._schema_lock_reason = None
+                        self._schema_verified = True
                 elif "result" in msg:
                     self._schema_verified = False
                     self._schema_lock_reason = f"Malformed tools/list response from '{self.server_name}'."

@@ -1440,10 +1440,16 @@ def _match_dollar_quote_tag(sql: str, start: int) -> str | None:
     return None
 
 
-def _scan_sql_pass(sql: str, *, backslash_escapes: bool) -> tuple[SqlAnalysis, bool]:
-    """Single-pass lexical state machine for SQL; optionally treats backslash as quote escape."""
+def _scan_sql_pass(
+    sql: str,
+    *,
+    backslash_escapes: bool,
+    hash_comments: bool = False,
+) -> tuple[SqlAnalysis, bool, bool]:
+    """Single-pass lexical state machine for SQL; optionally treats backslash as quote escape and '#' as comment."""
     analysis = SqlAnalysis()
     saw_quoted_backslash_escape = False
+    saw_hash = False
 
     # States: NORMAL, SINGLE_QUOTE, DOUBLE_QUOTE, BACKTICK, LINE_COMMENT,
     #         BLOCK_COMMENT, MYSQL_CONDITIONAL_COMMENT, DOLLAR_QUOTE
@@ -1479,6 +1485,14 @@ def _scan_sql_pass(sql: str, *, backslash_escapes: bool) -> tuple[SqlAnalysis, b
                 state = "LINE_COMMENT"
                 i += 2
                 continue
+            if ch == "#":
+                saw_hash = True
+                if hash_comments:
+                    _flush()
+                    return_state = state
+                    state = "LINE_COMMENT"
+                    i += 1
+                    continue
             if ch == "/" and i + 1 < n and sql[i + 1] == "*":
                 _flush()
                 if i + 2 < n and sql[i + 2] == "!":
@@ -1630,28 +1644,39 @@ def _scan_sql_pass(sql: str, *, backslash_escapes: bool) -> tuple[SqlAnalysis, b
                 analysis.has_attach_db = True
                 analysis.inferred_tags.add("sink:privileged_write")
 
-    return analysis, saw_quoted_backslash_escape
+    return analysis, saw_quoted_backslash_escape, saw_hash
+
+
+def _union_sql_analysis(primary: SqlAnalysis, alt: SqlAnalysis) -> None:
+    for verb in alt.verbs:
+        if verb not in primary.verbs:
+            primary.verbs.append(verb)
+    primary.has_copy_to_program = primary.has_copy_to_program or alt.has_copy_to_program
+    primary.has_into_outfile = primary.has_into_outfile or alt.has_into_outfile
+    primary.has_file_read_func = primary.has_file_read_func or alt.has_file_read_func
+    primary.has_attach_db = primary.has_attach_db or alt.has_attach_db
+    primary.malformed = primary.malformed or alt.malformed
+    primary.inferred_tags |= alt.inferred_tags
 
 
 def analyze_sql(sql: str) -> SqlAnalysis:
     """Analyze a SQL string using a deterministic single-pass lexical state machine.
 
-    When backslash-escaped quotes (\\', \\") appear inside quoted literals, also
-    runs a conservative MySQL default-mode pass and unions discovered verbs and sinks.
+    When backslash-escaped quotes (\\', \\") or MySQL '#' line comments appear,
+    runs conservative alternate passes and unions discovered verbs and sinks.
     """
     if not sql:
         return SqlAnalysis()
 
-    primary, saw_quoted_backslash_escape = _scan_sql_pass(sql, backslash_escapes=False)
+    primary, saw_quoted_backslash_escape, saw_hash = _scan_sql_pass(sql, backslash_escapes=False)
     if saw_quoted_backslash_escape:
-        alt, _ = _scan_sql_pass(sql, backslash_escapes=True)
-        for verb in alt.verbs:
-            if verb not in primary.verbs:
-                primary.verbs.append(verb)
-        primary.has_copy_to_program = primary.has_copy_to_program or alt.has_copy_to_program
-        primary.has_into_outfile = primary.has_into_outfile or alt.has_into_outfile
-        primary.has_file_read_func = primary.has_file_read_func or alt.has_file_read_func
-        primary.has_attach_db = primary.has_attach_db or alt.has_attach_db
-        primary.malformed = primary.malformed or alt.malformed
-        primary.inferred_tags |= alt.inferred_tags
+        alt, _, alt_hash = _scan_sql_pass(sql, backslash_escapes=True)
+        saw_hash = saw_hash or alt_hash
+        _union_sql_analysis(primary, alt)
+    if saw_hash:
+        alt_h, _, _ = _scan_sql_pass(sql, backslash_escapes=False, hash_comments=True)
+        _union_sql_analysis(primary, alt_h)
+        if saw_quoted_backslash_escape:
+            alt_hb, _, _ = _scan_sql_pass(sql, backslash_escapes=True, hash_comments=True)
+            _union_sql_analysis(primary, alt_hb)
     return primary

@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +32,15 @@ class AuditLogger:
 
     def __init__(self, log_path: Path | None = None) -> None:
         self.log_path = log_path if log_path is not None else Path.home() / ".taintseal" / "audit.jsonl"
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.log_path.parent, 0o700)
-        except OSError:
-            pass
+        parent = self.log_path.parent
+        created_parent = not parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        default_dir = (Path.home() / ".taintseal").resolve(strict=False)
+        if created_parent or parent.resolve(strict=False) == default_dir:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
 
     @staticmethod
     def _read_last_hash(fh: Any) -> str:
@@ -69,7 +74,22 @@ class AuditLogger:
         return GENESIS_HASH
 
     def append(self, entry: AuditEntry) -> AuditEntry:
-        fd = os.open(str(self.log_path), os.O_RDWR | os.O_CREAT, 0o600)
+        oflags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(self.log_path), oflags, 0o600)
+        except OSError as exc:
+            raise ValueError(f"Refusing to open audit log '{self.log_path.name}' (symlink or unwritable).") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Audit log path '{self.log_path.name}' must be a regular file.")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "a+b") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
@@ -83,10 +103,6 @@ class AuditLogger:
                 fh.flush()
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        try:
-            os.chmod(self.log_path, 0o600)
-        except OSError:
-            pass
         return AuditEntry.model_validate(data)
 
 
@@ -104,6 +120,8 @@ def verify_audit_log(log_path: Path) -> tuple[bool, str | None]:
                 data = json.loads(stripped)
             except json.JSONDecodeError as exc:
                 return False, f"Line {idx}: invalid JSON ({exc})"
+            if not isinstance(data, dict):
+                return False, f"Line {idx}: expected JSON object"
             if data.get("prev_hash") != expected_prev:
                 return False, f"Line {idx}: prev_hash mismatch"
             actual_hash = data.get("entry_hash")

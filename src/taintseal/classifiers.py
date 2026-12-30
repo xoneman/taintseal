@@ -152,7 +152,16 @@ def _iter_arg_strings(
         elif isinstance(val, dict):
             if depth == max_depth:
                 return
+            # Visit direct string values first so a huge sibling padding list cannot starve keys like 'command'/'url'.
+            nested: list[Any] = []
             for inner in val.values():
+                if isinstance(inner, str):
+                    out.append(inner)
+                    if len(out) >= max_leaves:
+                        return
+                elif isinstance(inner, (dict, list, tuple)):
+                    nested.append(inner)
+            for inner in nested:
                 _collect_all(inner, depth + 1)
                 if len(out) >= max_leaves:
                     return
@@ -195,8 +204,9 @@ def _iter_arg_strings(
 def _collect_url_hosts_recursive(arguments: dict[str, Any]) -> tuple[list[str], bool]:
     """Extract URL hosts across nested string leaves, including embedded markdown/text links."""
     hosts: list[str] = []
-    saw_malformed = False
-    for text in _iter_arg_strings(arguments, None):
+    strings = _iter_arg_strings(arguments, None)
+    saw_malformed = len(strings) >= _MAX_ARG_LEAVES
+    for text in strings:
         whole_host = extract_url_host(text)
         if whole_host and whole_host not in hosts:
             hosts.append(whole_host)

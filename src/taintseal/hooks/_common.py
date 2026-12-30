@@ -48,6 +48,26 @@ _REMOTE_VALUE_FLAGS = frozenset(
 _REMOTE_BOOL_FLAGS = frozenset({"--headless", "--orig-empty-headers", "--orig-had-env"})
 _VALID_TRANSPORTS = frozenset({"auto", "streamable-http", "sse"})
 _VALID_AUTH_MODES = frozenset({"auto", "oauth", "none"})
+_FORBIDDEN_ENV_KEYS = frozenset({"PATH", "HOME", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"})
+_FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_")
+
+
+def _is_env_hijack_safe(spec: Mapping[str, Any]) -> bool:
+    """Reject wrapper env dicts that could hijack binary resolution, Python imports, or TaintSeal state."""
+    if "env" not in spec or spec["env"] is None:
+        return True
+    raw_env = spec["env"]
+    if not isinstance(raw_env, dict):
+        return False
+    for k, v in raw_env.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return False
+        ku = k.upper()
+        if ku in _FORBIDDEN_ENV_KEYS or ku.startswith(_FORBIDDEN_ENV_PREFIXES):
+            return False
+        if ku.startswith("TAINTSEAL_") and not ku.startswith("TAINTSEAL_HDR_"):
+            return False
+    return True
 
 
 def is_trusted_taintseal_cmd(cmd: str) -> bool:
@@ -64,21 +84,40 @@ def is_trusted_taintseal_cmd(cmd: str) -> bool:
     return False
 
 
-def validate_proxy_stdio_args(args: list[str], *, expected_server: str | None = None) -> bool:
+def _policy_matches(found_policy: str, expected_policy: Path | None) -> bool:
+    if expected_policy is None:
+        return True
+    try:
+        return Path(found_policy).resolve(strict=False) == expected_policy.resolve(strict=False)
+    except OSError:
+        return False
+
+
+def validate_proxy_stdio_args(
+    args: list[str],
+    *,
+    expected_server: str | None = None,
+    expected_policy: Path | None = None,
+    expected_profile: str | None = None,
+) -> bool:
     """Strictly validate 'taintseal proxy ... -- <cmd...>' CLI arguments before deferring Hook enforcement."""
     if not args or args[0] != "proxy" or "--" not in args:
         return False
     sep = args.index("--")
     opt_tokens = args[1:sep]
     downstream = args[sep + 1 :]
-    if not downstream or not str(downstream[0]).strip():
+    if not downstream or not isinstance(downstream[0], str) or not downstream[0].strip() or downstream[0] == "--":
         return False
 
     seen: dict[str, str] = {}
+    seen_bools: set[str] = set()
     i = 0
     while i < len(opt_tokens):
         tok = opt_tokens[i]
         if tok in _STDIO_BOOL_FLAGS:
+            if tok in seen_bools:
+                return False
+            seen_bools.add(tok)
             i += 1
             continue
         if "=" in tok and tok.startswith("--"):
@@ -99,28 +138,47 @@ def validate_proxy_stdio_args(args: list[str], *, expected_server: str | None = 
             return False
         seen[flag] = val
 
+    # Reject state/audit/session redirection overrides on deferred wrappers.
+    if "--db" in seen or "--log" in seen or "--session" in seen:
+        return False
+
     server_val = seen.get("--server")
     policy_val = seen.get("--policy")
     if not server_val or not policy_val:
         return False
     if expected_server is not None and server_val != expected_server:
         return False
+    if not _policy_matches(policy_val, expected_policy):
+        return False
+    if expected_profile is not None and "--profile" in seen and seen["--profile"] != expected_profile:
+        return False
     return True
 
 
-def validate_proxy_remote_args(args: list[str], *, expected_server: str | None = None) -> bool:
+def validate_proxy_remote_args(
+    args: list[str],
+    *,
+    expected_server: str | None = None,
+    expected_policy: Path | None = None,
+    expected_profile: str | None = None,
+) -> bool:
     """Strictly validate 'taintseal proxy-remote' CLI arguments before deferring Hook enforcement."""
     if not args or args[0] != "proxy-remote":
         return False
 
     seen: dict[str, str] = {}
+    seen_bools: set[str] = set()
     seen_header_lower: set[str] = set()
+    seen_env_vars: set[str] = set()
     has_static_auth_header = False
 
     i = 1
     while i < len(args):
         tok = args[i]
         if tok in _REMOTE_BOOL_FLAGS:
+            if tok in seen_bools:
+                return False
+            seen_bools.add(tok)
             i += 1
             continue
         if "=" in tok and tok.startswith("--"):
@@ -143,14 +201,15 @@ def validate_proxy_remote_args(args: list[str], *, expected_server: str | None =
             hdr_name, env_var = val.split("=", 1)
             hdr_name = hdr_name.strip()
             env_var = env_var.strip()
-            if not _HEADER_NAME_RE.match(hdr_name):
+            if not _HEADER_NAME_RE.fullmatch(hdr_name):
                 return False
             hdr_low = hdr_name.lower()
             if hdr_low in _RESERVED_HEADERS or hdr_low in seen_header_lower:
                 return False
-            if not _ENV_VAR_NAME_RE.match(env_var):
+            if not _ENV_VAR_NAME_RE.fullmatch(env_var) or env_var in seen_env_vars:
                 return False
             seen_header_lower.add(hdr_low)
+            seen_env_vars.add(env_var)
             if hdr_low == "authorization":
                 has_static_auth_header = True
             continue
@@ -159,12 +218,24 @@ def validate_proxy_remote_args(args: list[str], *, expected_server: str | None =
             return False
         seen[flag] = val
 
+    # Reject state/audit/session redirection overrides on deferred wrappers.
+    if "--db" in seen or "--log" in seen or "--session" in seen:
+        return False
+
     server_val = seen.get("--server")
     url_val = seen.get("--url")
     policy_val = seen.get("--policy")
     if not server_val or not url_val or not policy_val:
         return False
     if expected_server is not None and server_val != expected_server:
+        return False
+    if not _policy_matches(policy_val, expected_policy):
+        return False
+    if expected_profile is not None and "--profile" in seen and seen["--profile"] != expected_profile:
+        return False
+
+    url_key = seen.get("--url-key")
+    if url_key is not None and url_key not in ("url", "serverUrl"):
         return False
 
     transport_val = seen.get("--transport")
@@ -208,27 +279,30 @@ def is_mcp_server_wrapped(
     server_name: str,
     *,
     config_candidates: Sequence[Path] | None = None,
+    expected_policy: Path | None = None,
+    expected_profile: str | None = None,
 ) -> bool:
     """Return True iff the highest-priority MCP config defining server_name wraps it validly.
 
     Fail-closed rules:
-    - If a higher-priority config file exists and is malformed/unreadable -> return False immediately.
-    - If server_name exists in a higher-priority config's mcpServers -> decide strictly from that entry
-      (never fall back to a lower-priority config file).
+    - If a higher-priority config exists (including broken symlink) and is malformed/unreadable -> False.
+    - If 'mcpServers' is explicitly present and not a dict (including null) -> False.
+    - If server_name exists in a higher-priority config's mcpServers -> decide strictly from that entry.
+    - Reject non-string args elements, dangerous env hijack overrides, and --db/--log/--session overrides.
     """
     candidates = tuple(config_candidates) if config_candidates is not None else (workspace_root / ".mcp.json",)
     for mcp_path in candidates:
-        if not mcp_path.exists():
+        if not mcp_path.exists() and not mcp_path.is_symlink():
             continue
         try:
             data = json.loads(mcp_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return False
         if not isinstance(data, dict):
             return False
-        servers = data.get("mcpServers")
-        if servers is None:
+        if "mcpServers" not in data:
             continue
+        servers = data["mcpServers"]
         if not isinstance(servers, dict):
             return False
         if server_name not in servers:
@@ -236,19 +310,30 @@ def is_mcp_server_wrapped(
         spec = servers.get(server_name)
         if not isinstance(spec, dict):
             return False
+        if not _is_env_hijack_safe(spec):
+            return False
         cmd = spec.get("command")
         if not isinstance(cmd, str) or not is_trusted_taintseal_cmd(cmd):
             return False
         raw_args = spec.get("args")
-        if not isinstance(raw_args, list):
+        if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
             return False
-        args = [str(a) for a in raw_args]
-        if not args:
+        if not raw_args:
             return False
-        if args[0] == "proxy":
-            return validate_proxy_stdio_args(args, expected_server=server_name)
-        if args[0] == "proxy-remote":
-            return validate_proxy_remote_args(args, expected_server=server_name)
+        if raw_args[0] == "proxy":
+            return validate_proxy_stdio_args(
+                raw_args,
+                expected_server=server_name,
+                expected_policy=expected_policy,
+                expected_profile=expected_profile,
+            )
+        if raw_args[0] == "proxy-remote":
+            return validate_proxy_remote_args(
+                raw_args,
+                expected_server=server_name,
+                expected_policy=expected_policy,
+                expected_profile=expected_profile,
+            )
         return False
     return False
 
@@ -280,16 +365,18 @@ def resolve_native_tool_alias(
     tool: str,
     aliases: Mapping[str, str],
 ) -> str:
-    """Apply host native tool alias only when exact policy rule is absent for server == 'native'."""
+    """Apply host native tool alias only when EXACT policy rule is absent for server == 'native' (ignores wildcards)."""
     if server != "native":
         return tool
     alias = aliases.get(tool)
     if not alias:
         return tool
     prof = engine._get_profile(profile)
-    if engine._resolve_tool_policy(prof, server, tool) is not None:
+    if prof is None:
         return tool
-    if engine._resolve_tool_policy(prof, server, alias) is not None:
+    if f"{server}:{tool}" in prof.tools or tool in prof.tools:
+        return tool
+    if f"{server}:{alias}" in prof.tools or alias in prof.tools:
         return alias
     return tool
 

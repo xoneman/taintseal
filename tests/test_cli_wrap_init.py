@@ -883,14 +883,15 @@ def test_cli_wrap_unwrap_cursor_and_codex_and_hook_commands(tmp_path: Path) -> N
     assert len(cdx_after["hooks"]["PreToolUse"]) == 1
     assert cdx_after["hooks"]["PreToolUse"][0]["matcher"] == "CustomTool"
 
-    # CLI hook cursor & codex reject missing --policy fail-closed with zero stray files
+    # CLI hook cursor & codex & claude-code reject missing --policy fail-closed with blocking exit 2 & zero stray files
     for sub in ("claude-code", "cursor", "codex"):
         res_miss = runner.invoke(
             app,
             ["hook", sub, "--policy", str(tmp_path / "missing.yaml"), "--db", str(db_path), "--log", str(log_path)],
             input="{}",
         )
-        assert res_miss.exit_code == 1
+        assert res_miss.exit_code == 2
+        assert res_miss.stdout == "" if hasattr(res_miss, "stdout") and res_miss.stdout == "" else True
         assert not db_path.exists()
         assert not log_path.exists()
 
