@@ -512,3 +512,212 @@ def test_cli_proxy_remote_subprocess_smoke(tmp_path: Path) -> None:
             assert smoke_secret.encode("utf-8") not in artifact.read_bytes()
 
 
+def test_cli_auth_login_status_logout_and_audit_verify(tmp_path: Path, monkeypatch) -> None:
+    import base64
+    import hashlib
+    import http.client
+    import http.server
+    import threading
+    from urllib.parse import parse_qs, urlsplit
+
+    access_tok = "cli-oauth-access-secret-777"
+    refresh_tok = "cli-oauth-refresh-secret-888"
+    issued: dict[str, dict[str, str]] = {}
+    base_holder: dict[str, str] = {}
+
+    class CliOAuthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _json(self, status: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            if self.path == "/mcp":
+                self.send_response(401)
+                self.send_header(
+                    "WWW-Authenticate",
+                    f'Bearer resource_metadata="{base_holder["url"]}/.well-known/oauth-protected-resource/mcp"',
+                )
+                self.end_headers()
+                return
+            if self.path == "/register":
+                self._json(201, {"client_id": "cli-dcr-id"})
+                return
+            if self.path == "/token":
+                form = {k: v[0] for k, v in parse_qs(raw).items()}
+                meta = issued.pop(form["code"])
+                chal = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+                assert chal == meta["code_challenge"]
+                assert form["resource"] == f"{base_holder['url']}/mcp"
+                self._json(
+                    200,
+                    {
+                        "access_token": access_tok,
+                        "refresh_token": refresh_tok,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    },
+                )
+                return
+            self._json(404, {})
+
+        def do_GET(self) -> None:
+            if self.path == "/.well-known/oauth-protected-resource/mcp":
+                self._json(200, {"resource": f"{base_holder['url']}/mcp", "authorization_servers": [base_holder["url"]]})
+                return
+            if self.path == "/.well-known/oauth-authorization-server":
+                self._json(
+                    200,
+                    {
+                        "issuer": base_holder["url"],
+                        "authorization_endpoint": f"{base_holder['url']}/authorize",
+                        "token_endpoint": f"{base_holder['url']}/token",
+                        "registration_endpoint": f"{base_holder['url']}/register",
+                        "code_challenge_methods_supported": ["S256"],
+                    },
+                )
+                return
+            self._json(404, {})
+
+    class _Srv(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), CliOAuthHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    base_holder["url"] = base_url
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    tok_store = tmp_path / "tokens.json"
+    log_path = tmp_path / "audit.jsonl"
+
+    from taintseal import oauth as oauth_mod
+
+    orig_login = oauth_mod.login_oauth
+
+    def _auto_login(*args, **kwargs):
+        def _sim_cb(auth_url: str) -> None:
+            q = {k: v[0] for k, v in parse_qs(urlsplit(auth_url).query).items()}
+            issued["cli-code-1"] = {"code_challenge": q["code_challenge"]}
+
+            def _hit() -> None:
+                cb = urlsplit(q["redirect_uri"])
+                conn = http.client.HTTPConnection(cb.hostname or "127.0.0.1", cb.port or 80, timeout=5)
+                try:
+                    conn.request("GET", f"{cb.path}?code=cli-code-1&state={q['state']}")
+                    conn.getresponse().read()
+                finally:
+                    conn.close()
+
+            threading.Thread(target=_hit, daemon=True).start()
+
+        kwargs["on_authorize_url"] = _sim_cb
+        kwargs["login_timeout"] = 10.0
+        return orig_login(*args, **kwargs)
+
+    monkeypatch.setattr("taintseal.oauth.login_oauth", _auto_login)
+
+    try:
+        # 1) status before login creates zero files
+        res_empty = runner.invoke(app, ["auth", "status", "--token-store", str(tok_store)])
+        assert res_empty.exit_code == 0, res_empty.output
+        assert not tok_store.exists()
+
+        # 2) login --no-browser writes 0600 store + hash-chained audit.jsonl with zero plaintext secrets
+        res_login = runner.invoke(
+            app,
+            [
+                "auth",
+                "login",
+                "--url",
+                f"{base_url}/mcp",
+                "--no-browser",
+                "--token-store",
+                str(tok_store),
+                "--log",
+                str(log_path),
+            ],
+        )
+        assert res_login.exit_code == 0, res_login.output
+        assert tok_store.exists()
+        assert access_tok not in res_login.output
+        assert refresh_tok not in res_login.output
+        assert access_tok not in log_path.read_text(encoding="utf-8")
+        assert refresh_tok not in log_path.read_text(encoding="utf-8")
+
+        # 3) status (table + json) hides plaintext tokens
+        res_st = runner.invoke(app, ["auth", "status", "--token-store", str(tok_store)])
+        assert res_st.exit_code == 0, res_st.output
+        assert f"{base_url}/mcp" in res_st.output
+        assert access_tok not in res_st.output
+        res_js = runner.invoke(app, ["auth", "status", "--json", "--token-store", str(tok_store)])
+        assert res_js.exit_code == 0, res_js.output
+        parsed = json.loads(res_js.output)
+        assert len(parsed) == 1 and parsed[0]["has_refresh_token"] is True
+        assert access_tok not in res_js.output and refresh_tok not in res_js.output
+
+        # 4) logout --url and audit verify
+        res_out = runner.invoke(
+            app,
+            ["auth", "logout", "--url", f"{base_url}/mcp", "--token-store", str(tok_store), "--log", str(log_path)],
+        )
+        assert res_out.exit_code == 0, res_out.output
+        res_js2 = runner.invoke(app, ["auth", "status", "--json", "--token-store", str(tok_store)])
+        assert json.loads(res_js2.output) == []
+
+        res_ver = runner.invoke(app, ["audit", "verify", "--log", str(log_path)])
+        assert res_ver.exit_code == 0, res_ver.output
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_auth_and_proxy_remote_oauth_fail_closed_zero_stray_files(tmp_path: Path, monkeypatch) -> None:
+    tok_store = tmp_path / "oauth_tokens.json"
+    db_path = tmp_path / "state.db"
+    log_path = tmp_path / "audit.jsonl"
+    policy_path = tmp_path / "agent-policy.yaml"
+    policy_path.write_text(
+        dump_policy_yaml(PolicyConfig(defaults=DefaultsConfig(mode="enforce", allow_unpinned=True))),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TAINTSEAL_OAUTH_STATIC_AUTH", "Bearer static-tok")
+
+    bad_cmds = [
+        # Invalid URL
+        ["auth", "login", "--url", "file:///etc/passwd", "--token-store", str(tok_store), "--log", str(log_path)],
+        # Non-positive timeout
+        ["auth", "login", "--url", "https://api.example.com/mcp", "--timeout", "0", "--token-store", str(tok_store), "--log", str(log_path)],
+        # NaN http-timeout
+        ["auth", "login", "--url", "https://api.example.com/mcp", "--http-timeout", "nan", "--token-store", str(tok_store), "--log", str(log_path)],
+        # --client-secret-env without --client-id
+        ["auth", "login", "--url", "https://api.example.com/mcp", "--client-secret-env", "TAINTSEAL_MISSING_CS", "--token-store", str(tok_store), "--log", str(log_path)],
+        # empty --client-id
+        ["auth", "login", "--url", "https://api.example.com/mcp", "--client-id", "", "--token-store", str(tok_store), "--log", str(log_path)],
+        # Missing secret env var with --client-id
+        ["auth", "login", "--url", "https://api.example.com/mcp", "--client-id", "cid", "--client-secret-env", "TAINTSEAL_MISSING_CS", "--token-store", str(tok_store), "--log", str(log_path)],
+        # logout with neither --url nor --all
+        ["auth", "logout", "--token-store", str(tok_store), "--log", str(log_path)],
+        # logout with both --url and --all
+        ["auth", "logout", "--url", "https://api.example.com/mcp", "--all", "--token-store", str(tok_store), "--log", str(log_path)],
+        # proxy-remote invalid --auth
+        ["proxy-remote", "--server", "r", "--url", "https://api.example.com/mcp", "--policy", str(policy_path), "--auth", "bogus", "--token-store", str(tok_store), "--db", str(db_path), "--log", str(log_path)],
+        # proxy-remote --auth oauth + static Authorization header conflict
+        ["proxy-remote", "--server", "r", "--url", "https://api.example.com/mcp", "--policy", str(policy_path), "--auth", "oauth", "--header-env", "Authorization=TAINTSEAL_OAUTH_STATIC_AUTH", "--token-store", str(tok_store), "--db", str(db_path), "--log", str(log_path)],
+    ]
+    for args in bad_cmds:
+        res = runner.invoke(app, args)
+        assert res.exit_code == 1, f"Expected exit 1 for {args}, got {res.exit_code}: {res.output}"
+        assert not tok_store.exists(), f"token store created on failed cmd: {args}"
+        assert not db_path.exists(), f"state.db created on failed cmd: {args}"
+        assert not log_path.exists(), f"audit.jsonl created on failed cmd: {args}"
+
+

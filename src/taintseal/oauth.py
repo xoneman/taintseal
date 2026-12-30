@@ -765,6 +765,8 @@ def login_oauth(
 ) -> OAuthTokenRecord:
     """Run interactive OAuth 2.1 Authorization Code + PKCE S256 login via ephemeral 127.0.0.1:0 callback."""
     canonical = canonicalize_resource_url(url)
+    if client_id is not None and not client_id.strip():
+        raise OAuthError("OAuth client_id must be a non-empty string.")
     target_is_loopback = is_loopback_host(urlsplit(canonical).hostname or "")
 
     www_auth = _probe_www_authenticate(canonical, timeout=http_timeout, ssl_context=ssl_context)

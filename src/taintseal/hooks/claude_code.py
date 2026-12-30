@@ -21,6 +21,8 @@ _REMOTE_VALUE_FLAGS = frozenset(
         "--url",
         "--policy",
         "--transport",
+        "--auth",
+        "--token-store",
         "--header-env",
         "--profile",
         "--session",
@@ -54,6 +56,8 @@ def _validate_proxy_remote_args(args: list[str]) -> bool:
         return False
     url_val: str | None = None
     policy_val: str | None = None
+    auth_val: str | None = None
+    token_store_val: str | None = None
     i = 1
     while i < len(args):
         tok = args[i]
@@ -82,6 +86,14 @@ def _validate_proxy_remote_args(args: list[str]) -> bool:
             if policy_val is not None:
                 return False
             policy_val = val
+        elif flag == "--auth":
+            if auth_val is not None or val not in ("auto", "oauth", "none"):
+                return False
+            auth_val = val
+        elif flag == "--token-store":
+            if token_store_val is not None or not val.strip():
+                return False
+            token_store_val = val
 
     if not url_val or not policy_val or not policy_val.strip():
         return False
