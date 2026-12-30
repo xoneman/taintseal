@@ -19,6 +19,7 @@ def isolate_taintseal_home(
     monkeypatch.setenv("HOME", str(isolated_home))
     monkeypatch.delenv("TAINTSEAL_STATE_DB", raising=False)
     monkeypatch.delenv("TAINTSEAL_AUDIT_LOG", raising=False)
+    monkeypatch.delenv("TAINTSEAL_OAUTH_TOKENS", raising=False)
 
     yield isolated_home
 
