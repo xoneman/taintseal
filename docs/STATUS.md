@@ -9,7 +9,7 @@
 **Last Updated:** 2026-12-30
 **Branch:** `main`
 **Remote:** `https://github.com/xoneman/taintseal` (public)
-**Test Suite:** `.venv/bin/python -m pytest -v` → **301 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **15** in `tests/test_remote_proxy.py`, **6** in `tests/test_remote_wrap_hook.py`)
+**Test Suite:** `.venv/bin/python -m pytest -v` → **313 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **18** in `tests/test_remote_proxy.py`, **8** in `tests/test_remote_wrap_hook.py`, **4** in `tests/test_oauth.py`, **11** in `tests/test_cli_wrap_init.py`)
 
 ## Completed Milestones
 
@@ -187,7 +187,8 @@
 3. **Public Launch (`v0.1.2`) — Live**:
    - Published to PyPI (`taintseal==0.1.2`) and GitHub Releases (`https://github.com/xoneman/taintseal/releases/tag/v0.1.2`) via Node 24-native `.github/workflows/release.yml` OIDC Trusted Publishing (`xoneman/taintseal`).
 4. **V1.4 Candidate Priorities**:
-   - **Completed on `main` — V1.4a Remote MCP Runtime Proxy (`Streamable HTTP / Legacy HTTP+SSE`)**: zero-daemon direct `stdio`↔HTTP/SSE `taintseal proxy-remote` sharing `MCPMessageInterceptor` with `MCPStdioProxy` (local loopback proxy rejected to preserve RFC 8707 OAuth compatibility and zero daemon/port surface). Next up: **V1.4b** pure-stdlib MCP OAuth 2.1 PKCE (RFC 9728 / 8414 / 8707 / 7591).
+   - **Completed on `main` — V1.4a Remote MCP Runtime Proxy (`Streamable HTTP / Legacy HTTP+SSE`)**: zero-daemon direct `stdio`↔HTTP/SSE `taintseal proxy-remote` sharing `MCPMessageInterceptor` with `MCPStdioProxy` (local loopback proxy rejected to preserve RFC 8707 OAuth compatibility and zero daemon/port surface).
+   - **In progress (`feat/v1-4b-mcp-oauth`) — V1.4b Pure-Stdlib MCP OAuth 2.1 PKCE**: RFC 9728 / 8414 / OIDC / 8707 `resource` / 7591 DCR + mandatory `S256` PKCE, lazy atomic `0600` token store, single coalesced silent refresh in `MCPRemoteProxy` (Detail A: fail-closed guidance, zero browser popup), `taintseal auth login|status|logout`, smart `wrap --include-remote-oauth` / cached-login auto-wrap (Detail B: lossless `unwrap`), strict Hook deferral checks, and AST TLS/stdlib guardrail.
    - **P1 — Multi-Host Native Hooks**: extend thin native hook adapters beyond Claude Code (e.g., Cursor / Codex CLI) sharing the same SQLite WAL taint store and policy engine.
    - **P2 — Scanner Maintainability & Recall**: modularize `src/taintseal/scanner/ts_js_scanner.py` (5,457 LOC) into a `scanner/ts_js/` subpackage while keeping `scan_ts_js_repo` backward-compatible, and add dynamic array-loop registration recall (`tools.forEach((t) => server.tool(...))`, e.g., `mcp-server-browserbase`).
 5. **Medium- & Long-Term Roadmap (`V1.5` → `V2.0` → Ecosystem)**:
@@ -203,7 +204,7 @@
 **最后更新：** 2026-12-30  
 **分支：** `main`  
 **远端：** `https://github.com/xoneman/taintseal`（公开仓库）  
-**测试套件：** `.venv/bin/python -m pytest -v` → **301 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **15** 条、`tests/test_remote_wrap_hook.py` **6** 条）
+**测试套件：** `.venv/bin/python -m pytest -v` → **313 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **18** 条、`tests/test_remote_wrap_hook.py` **8** 条、`tests/test_oauth.py` **4** 条、`tests/test_cli_wrap_init.py` **11** 条）
 
 ### 已完成里程碑
 
@@ -349,7 +350,8 @@
 3. **公开发布（`v0.1.2`）—— 已上线**：
    - 已通过 Node 24 原生 `.github/workflows/release.yml` OIDC Trusted Publishing（`xoneman/taintseal`）正式发布至 PyPI（`taintseal==0.1.2`）与 GitHub Releases（`https://github.com/xoneman/taintseal/releases/tag/v0.1.2`）。
 4. **V1.4 候选优先级**：
-   - **已在 `main` 完成 — V1.4a 远程 MCP 运行时代理（`Streamable HTTP / Legacy HTTP+SSE`）**：零守护进程 `stdio`↔HTTP/SSE 直连代理 `taintseal proxy-remote`，与 `MCPStdioProxy` 共享 `MCPMessageInterceptor`（放弃本地回环代理方案以兼容 RFC 8707 OAuth 且零监听端口）。下一步：**V1.4b** 纯 stdlib MCP OAuth 2.1 PKCE（RFC 9728 / 8414 / 8707 / 7591）。
+   - **已在 `main` 完成 — V1.4a 远程 MCP 运行时代理（`Streamable HTTP / Legacy HTTP+SSE`）**：零守护进程 `stdio`↔HTTP/SSE 直连代理 `taintseal proxy-remote`，与 `MCPStdioProxy` 共享 `MCPMessageInterceptor`（放弃本地回环代理方案以兼容 RFC 8707 OAuth 且零监听端口）。
+   - **当前分支完成待审查合入（`feat/v1-4b-mcp-oauth`）— V1.4b 纯 stdlib MCP OAuth 2.1 PKCE**：RFC 9728 / 8414 / OIDC / 8707 `resource` / 7591 动态注册 + 强制 `S256` PKCE、惰性 `0600` 原子令牌库、`MCPRemoteProxy` 并发合并单次静默刷新（细节 A：Fail-Closed 引导、后台零弹窗）、`taintseal auth login|status|logout`、智能 `wrap --include-remote-oauth` 与已登录自动包装（细节 B：无损 `unwrap`）、严格 Hook 校验与 AST TLS/stdlib 门禁。
    - **P1 — 多宿主原生 Hook**：在 Claude Code 之外扩展轻量原生 Hook 适配器（如 Cursor / Codex CLI），共享同一份 SQLite WAL 污点存储与策略引擎。
    - **P2 — 扫描器可维护性与召回**：将 `src/taintseal/scanner/ts_js_scanner.py`（5,457 行）拆分为 `scanner/ts_js/` 子包（保持 `scan_ts_js_repo` 向后兼容），并补齐动态数组循环注册召回（`tools.forEach((t) => server.tool(...))`，如 `mcp-server-browserbase`）。
 5. **中长期演进路线（`V1.5` → `V2.0` → 生态分层）**：
