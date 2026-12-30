@@ -721,3 +721,96 @@ def test_cli_auth_and_proxy_remote_oauth_fail_closed_zero_stray_files(tmp_path: 
         assert not log_path.exists(), f"audit.jsonl created on failed cmd: {args}"
 
 
+def test_gate2_fixes_cli_audit_rollback_and_non_loopback_http(tmp_path: Path, monkeypatch) -> None:
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+
+    tok_store = tmp_path / "tokens.json"
+    bad_log = tmp_path / "corrupt_audit.jsonl"
+    bad_log.write_text("{corrupt-audit-line\n", encoding="utf-8")
+
+    # Critical #1: proxy-remote --auth oauth rejects non-loopback http:// with zero stray files
+    db_path = tmp_path / "state.db"
+    policy_path = tmp_path / "agent-policy.yaml"
+    policy_path.write_text(
+        dump_policy_yaml(PolicyConfig(defaults=DefaultsConfig(mode="enforce", allow_unpinned=True))),
+        encoding="utf-8",
+    )
+    res_http = runner.invoke(
+        app,
+        [
+            "proxy-remote",
+            "--server",
+            "r",
+            "--url",
+            "http://remote.example.com/mcp",
+            "--policy",
+            str(policy_path),
+            "--auth",
+            "oauth",
+            "--token-store",
+            str(tok_store),
+            "--db",
+            str(db_path),
+            "--log",
+            str(bad_log),
+        ],
+    )
+    assert res_http.exit_code == 1
+    assert not db_path.exists()
+    assert not tok_store.exists()
+
+    # Important #5: auth logout fails closed & rolls back (preserves token) when audit.jsonl is corrupt
+    store = OAuthTokenStore(tok_store)
+    store.save(
+        OAuthTokenRecord(
+            resource="https://api.example.com/mcp",
+            issuer="https://auth.example.com",
+            token_endpoint="https://auth.example.com/token",
+            client_id="cid",
+            access_token="tok-must-survive",
+        )
+    )
+    res_logout_fail = runner.invoke(
+        app,
+        [
+            "auth",
+            "logout",
+            "--url",
+            "https://api.example.com/mcp",
+            "--token-store",
+            str(tok_store),
+            "--log",
+            str(bad_log),
+        ],
+    )
+    assert res_logout_fail.exit_code == 1
+    assert store.get("https://api.example.com/mcp") is not None
+    assert store.get("https://api.example.com/mcp").access_token == "tok-must-survive"
+
+    # Important #5: auth login pre-checks corrupt audit.jsonl and corrupt token store before login
+    login_called = False
+
+    def _boom_login(*args, **kwargs):
+        nonlocal login_called
+        login_called = True
+        raise AssertionError("login_oauth must not run when audit.jsonl or token store is corrupt")
+
+    monkeypatch.setattr("taintseal.oauth.login_oauth", _boom_login)
+    res_login_fail = runner.invoke(
+        app,
+        [
+            "auth",
+            "login",
+            "--url",
+            "https://api.example.com/mcp",
+            "--no-browser",
+            "--token-store",
+            str(tok_store),
+            "--log",
+            str(bad_log),
+        ],
+    )
+    assert res_login_fail.exit_code == 1
+    assert login_called is False
+
+

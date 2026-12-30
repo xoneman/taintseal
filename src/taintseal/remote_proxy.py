@@ -485,7 +485,24 @@ class MCPRemoteProxy:
         if auth_mode == "oauth" and token_store is None:
             raise RemoteTransportError("OAuth token store is required when auth_mode='oauth'.")
 
-        from taintseal.oauth import canonicalize_resource_url
+        from taintseal.oauth import (
+            OAuthError,
+            canonicalize_resource_url,
+            is_loopback_host,
+            validate_oauth_endpoint_url,
+        )
+
+        canonical_res = canonicalize_resource_url(url)
+        if auth_mode == "oauth":
+            target_lb = is_loopback_host(urlsplit(canonical_res).hostname or "")
+            try:
+                validate_oauth_endpoint_url(
+                    canonical_res,
+                    allow_http_loopback=target_lb,
+                    allow_loopback_host=target_lb,
+                )
+            except OAuthError as exc:
+                raise RemoteTransportError(str(exc)) from exc
 
         self.server_name = server_name
         self.url = url
@@ -496,7 +513,7 @@ class MCPRemoteProxy:
         self.auth_mode = auth_mode
         self.timeout = float(timeout)
         self._token_store = token_store
-        self._canonical_resource = canonicalize_resource_url(url)
+        self._canonical_resource = canonical_res
         self._oauth_lock = threading.Lock()
         self._oauth_token: str | None = None
         self._ssl_context = ssl_context if ssl_context is not None else ssl.create_default_context()
@@ -527,7 +544,14 @@ class MCPRemoteProxy:
         """Load cached OAuth token and perform at most one coalesced silent refresh (never opens browser)."""
         if self.auth_mode == "none" or self._has_static_auth or self._token_store is None:
             return None
-        from taintseal.oauth import OAuthError, OAuthRequiredError, OAuthStoreError, refresh_oauth_token
+        from taintseal.oauth import (
+            OAuthError,
+            OAuthRequiredError,
+            OAuthStoreError,
+            is_loopback_host,
+            refresh_oauth_token,
+            validate_oauth_endpoint_url,
+        )
 
         safe_url = sanitize_url(self.url)
         with self._oauth_lock:
@@ -547,14 +571,25 @@ class MCPRemoteProxy:
                         f"Run: taintseal auth login --url {safe_url}"
                     )
                 return None
+            target_lb = is_loopback_host(urlsplit(self._canonical_resource).hostname or "")
+            try:
+                validate_oauth_endpoint_url(
+                    self._canonical_resource,
+                    allow_http_loopback=target_lb,
+                    allow_loopback_host=target_lb,
+                )
+            except OAuthError as exc:
+                self._oauth_token = None
+                raise OAuthRequiredError(
+                    f"[TaintSeal] Refusing to send OAuth Bearer token over insecure URL '{safe_url}': {exc}"
+                ) from exc
             if (
                 force_refresh
                 and failed_token is not None
-                and self._oauth_token is not None
-                and self._oauth_token != failed_token
                 and rec.access_token != failed_token
-                and not rec.is_expired(skew_seconds=60.0)
+                and not rec.is_expired(skew_seconds=0.0)
             ):
+                self._oauth_token = rec.access_token
                 return rec.access_token
             if force_refresh or rec.is_expired(skew_seconds=60.0):
                 try:

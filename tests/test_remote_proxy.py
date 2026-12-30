@@ -1704,3 +1704,83 @@ async def test_remote_proxy_oauth_legacy_sse_refresh_and_403_no_loop(tmp_path: P
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_gate2_fixes_proxy_non_loopback_http_and_short_lived_cross_proc_coalesce(tmp_path: Path) -> None:
+    import time
+
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+    from taintseal.remote_proxy import MCPRemoteProxy, RemoteTransportError
+
+    engine, store, _, _ = _build_remote_engine(tmp_path, allow_unpinned=True)
+    token_store = OAuthTokenStore(tmp_path / "tokens.json")
+    try:
+        # Critical #1: auth_mode="oauth" rejects plaintext non-loopback http:// MCP URL at init
+        with pytest.raises(RemoteTransportError, match="HTTPS"):
+            MCPRemoteProxy(
+                "fetch",
+                "http://remote.example.com/mcp",
+                engine,
+                "ide:claude-code",
+                "bad-http-oauth",
+                auth_mode="oauth",
+                token_store=token_store,
+            )
+
+        # Important #7: short-lived token (expires_in <= 60s) written by ANOTHER process MUST coalesce on 401
+        refresh_calls = 0
+
+        class ShortLivedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                nonlocal refresh_calls
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                if self.path == "/token":
+                    refresh_calls += 1
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                raw = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv, base_url = _start_server(ShortLivedHandler)
+        try:
+            p = MCPRemoteProxy(
+                "fetch",
+                f"{base_url}/mcp",
+                engine,
+                "ide:claude-code",
+                "coalesce-cross",
+                auth_mode="oauth",
+                token_store=token_store,
+                timeout=3.0,
+            )
+            p._oauth_token = "tok-old"
+            token_store.save(
+                OAuthTokenRecord(
+                    resource=f"{base_url}/mcp",
+                    issuer=base_url,
+                    token_endpoint=f"{base_url}/token",
+                    client_id="cid",
+                    access_token="tok-from-other-proc",
+                    refresh_token="rt-new",
+                    expires_at=time.time() + 30.0,
+                )
+            )
+            tok = p._ensure_oauth_token_sync(force_refresh=True, failed_token="tok-old")
+            assert tok == "tok-from-other-proc"
+            assert p._oauth_token == "tok-from-other-proc"
+            assert refresh_calls == 0
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        store.close()
+
+

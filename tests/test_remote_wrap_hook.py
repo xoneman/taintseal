@@ -502,6 +502,14 @@ def test_wrap_remote_oauth_opt_in_and_cached_login_lossless_unwrap(tmp_path: Pat
     unwrap_mcp_config(mcp_path)
     assert json.loads(mcp_path.read_text(encoding="utf-8")) == orig_payload
 
+    # Gate 2 Critical #1: wrap --include-remote-oauth MUST reject plaintext non-loopback http:// atomically
+    bad_http = {"mcpServers": {"insecure": {"type": "http", "url": "http://remote.example.com/mcp"}}}
+    bad_raw = json.dumps(bad_http, indent=2) + "\n"
+    mcp_path.write_text(bad_raw, encoding="utf-8")
+    with pytest.raises(ValueError, match="HTTPS"):
+        wrap_mcp_config(mcp_path, policy_path, include_remote_oauth=True, token_store=tmp_path / "missing.json")
+    assert mcp_path.read_text(encoding="utf-8") == bad_raw
+
 
 def test_hook_defers_valid_proxy_remote_oauth_and_paired_positive_spoof_counterparts(tmp_path: Path) -> None:
     engine, store = _make_hook_engine(tmp_path)
@@ -537,6 +545,10 @@ def test_hook_defers_valid_proxy_remote_oauth_and_paired_positive_spoof_counterp
             ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--auth", "oauth", "--auth", "none"],
             ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--token-store="],
             ["proxy-remote", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--token-store", "/a.json", "--token-store", "/b.json"],
+            # Gate 2 Important #8: conflicting --auth oauth + static Authorization & non-loopback http://
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--auth", "oauth", "--header-env", "Authorization=MY_TOK"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "https://mcp.example.com/mcp", "--policy", "p.yaml", "--auth=oauth", "--header-env=authorization=MY_TOK"],
+            ["proxy-remote", "--server", "remote_srv", "--url", "http://mcp.example.com/mcp", "--policy", "p.yaml", "--auth", "oauth"],
         ]
         for idx, bargs in enumerate(bad_args_list):
             mcp_path.write_text(

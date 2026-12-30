@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import math
 import os
 import secrets
+import socket
 import ssl
+import stat
 import tempfile
 import threading
 import time
 import webbrowser
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from taintseal.remote_proxy import (
@@ -58,8 +63,39 @@ def default_token_store_path() -> Path:
 
 
 def is_loopback_host(host: str) -> bool:
-    """Return True if host is an explicit loopback hostname or IP literal."""
-    return host.strip().lower() in _LOOPBACK_HOSTS
+    """Return True if host is a loopback or unspecified hostname/IP literal (incl. mapped IPv6/subdomains)."""
+    norm = host.strip().lower().rstrip(".")
+    if not norm:
+        return False
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(norm)
+    except ValueError:
+        # Catch non-canonical numeric IPv4 forms (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1).
+        try:
+            packed = socket.inet_aton(norm)
+            ip = ipaddress.IPv4Address(packed)
+        except OSError:
+            return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _is_non_canonical_numeric_ipv4(host: str) -> bool:
+    norm = host.strip().lower().rstrip(".")
+    if not norm:
+        return False
+    try:
+        ipaddress.ip_address(norm)
+        return False
+    except ValueError:
+        try:
+            socket.inet_aton(norm)
+            return True
+        except OSError:
+            return False
 
 
 def canonicalize_resource_url(url: str) -> str:
@@ -84,8 +120,9 @@ def validate_oauth_endpoint_url(
     *,
     allow_http_loopback: bool = False,
     allow_loopback_host: bool = False,
+    allow_query: bool = True,
 ) -> str:
-    """Validate an OAuth endpoint URL, enforcing HTTPS and blocking loopback SSRF for remote targets."""
+    """Validate an OAuth endpoint URL, enforcing HTTPS and blocking loopback/unspecified/numeric SSRF."""
     try:
         validate_remote_url(url)
     except RemoteTransportError as exc:
@@ -93,8 +130,12 @@ def validate_oauth_endpoint_url(
     parsed = urlsplit(url)
     if parsed.fragment:
         raise OAuthError(f"OAuth endpoint URL must not contain a fragment: {sanitize_url(url)}")
+    if not allow_query and parsed.query:
+        raise OAuthError(f"OAuth issuer URL must not contain a query string: {sanitize_url(url)}")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
+    if _is_non_canonical_numeric_ipv4(host):
+        raise OAuthError(f"Rejected non-canonical numeric IPv4 host in OAuth URL: {sanitize_url(url)}")
     loopback = is_loopback_host(host)
     if loopback and not allow_loopback_host:
         raise OAuthError(f"Rejected loopback OAuth endpoint for non-loopback target: {sanitize_url(url)}")
@@ -282,13 +323,62 @@ class OAuthTokenStore:
         self.path = path if path is not None else default_token_store_path()
         self._lock = threading.Lock()
 
-    def _read_entries_unlocked(self) -> dict[str, OAuthTokenRecord]:
-        if not self.path.exists():
-            return {}
+    def _lock_path(self) -> Path:
+        return self.path.with_name(f".{self.path.name}.lock")
+
+    @contextmanager
+    def _file_lock_unlocked(self) -> Iterator[None]:
+        parent = self.path.parent
+        created_parent = not parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        is_default_dir = parent.resolve(strict=False) == default_token_store_path().parent.resolve(strict=False)
+        if created_parent or is_default_dir:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        lock_fd = os.open(str(self._lock_path()), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            raw_text = self.path.read_text(encoding="utf-8")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+    def _read_entries_unlocked(self) -> dict[str, OAuthTokenRecord]:
+        if not os.path.lexists(self.path):
+            return {}
+        oflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(self.path), oflags)
+        except OSError as exc:
+            raise OAuthStoreError(
+                f"Failed to open OAuth token store '{self.path.name}' (symlink or unreadable)."
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OAuthStoreError(f"OAuth token store '{self.path.name}' must be a regular file.")
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                raw_text = fh.read()
+        except OAuthStoreError:
+            raise
+        except (OSError, UnicodeDecodeError) as exc:
+            raise OAuthStoreError(
+                f"Failed to read OAuth token store '{self.path.name}' (corrupt or unreadable)."
+            ) from exc
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
             data = json.loads(raw_text)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except json.JSONDecodeError as exc:
             raise OAuthStoreError(f"Failed to read OAuth token store '{self.path.name}' (corrupt or unreadable).") from exc
         if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
             raise OAuthStoreError(f"Invalid schema in OAuth token store '{self.path.name}'.")
@@ -300,11 +390,14 @@ class OAuthTokenStore:
 
     def _write_entries_unlocked(self, entries: dict[str, OAuthTokenRecord]) -> None:
         parent = self.path.parent
+        created_parent = not parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
+        is_default_dir = parent.resolve(strict=False) == default_token_store_path().parent.resolve(strict=False)
+        if created_parent or is_default_dir:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
         payload = {
             "version": _STORE_SCHEMA_VERSION,
             "entries": {k: _record_to_dict(v) for k, v in sorted(entries.items())},
@@ -348,9 +441,14 @@ class OAuthTokenStore:
             entries = self._read_entries_unlocked()
             return list(entries.values())
 
+    def snapshot_entries(self) -> dict[str, OAuthTokenRecord]:
+        """Read-only snapshot of existing entries for rollback (creates zero files)."""
+        with self._lock:
+            return dict(self._read_entries_unlocked())
+
     def save(self, record: OAuthTokenRecord) -> OAuthTokenRecord:
         validated = _validate_record_fields(record)
-        with self._lock:
+        with self._lock, self._file_lock_unlocked():
             entries = self._read_entries_unlocked()
             entries[validated.resource] = validated
             self._write_entries_unlocked(entries)
@@ -359,24 +457,31 @@ class OAuthTokenStore:
     def delete(self, resource_url: str) -> bool:
         key = canonicalize_resource_url(resource_url)
         with self._lock:
-            if not self.path.exists():
+            if not os.path.lexists(self.path):
                 return False
-            entries = self._read_entries_unlocked()
-            if key not in entries:
-                return False
-            del entries[key]
-            self._write_entries_unlocked(entries)
-            return True
+            with self._file_lock_unlocked():
+                entries = self._read_entries_unlocked()
+                if key not in entries:
+                    return False
+                del entries[key]
+                self._write_entries_unlocked(entries)
+                return True
 
     def clear(self) -> int:
         with self._lock:
-            if not self.path.exists():
+            if not os.path.lexists(self.path):
                 return 0
-            entries = self._read_entries_unlocked()
-            count = len(entries)
-            if count > 0:
-                self._write_entries_unlocked({})
-            return count
+            with self._file_lock_unlocked():
+                entries = self._read_entries_unlocked()
+                count = len(entries)
+                if count > 0:
+                    self._write_entries_unlocked({})
+                return count
+
+    def restore_entries(self, entries: dict[str, OAuthTokenRecord]) -> None:
+        """Atomically restore a previously snapshotted entry map (used on audit failure rollback)."""
+        with self._lock, self._file_lock_unlocked():
+            self._write_entries_unlocked(entries)
 
 
 def _http_request(
@@ -450,6 +555,11 @@ def discover_protected_resource_metadata(
     canonical = canonicalize_resource_url(resource_url)
     parsed = urlsplit(canonical)
     target_is_loopback = is_loopback_host(parsed.hostname or "")
+    validate_oauth_endpoint_url(
+        canonical,
+        allow_http_loopback=target_is_loopback,
+        allow_loopback_host=target_is_loopback,
+    )
     origin = _origin_string(canonical)
     target_path = parsed.path
 
@@ -486,20 +596,23 @@ def discover_protected_resource_metadata(
         data = _parse_json_body(raw, prm_url)
 
         meta_resource = data.get("resource")
-        if isinstance(meta_resource, str) and meta_resource:
-            canon_meta = canonicalize_resource_url(meta_resource)
-            try:
-                if _origin_tuple(canon_meta) != _origin_tuple(canonical):
-                    raise OAuthError(
-                        f"Protected Resource Metadata origin mismatch for '{sanitize_url(prm_url)}'."
-                    )
-            except RemoteTransportError as exc:
-                raise OAuthError(str(exc)) from exc
-            meta_path = urlsplit(canon_meta).path
-            if meta_path and target_path != meta_path and not target_path.startswith(meta_path.rstrip("/") + "/"):
+        if not isinstance(meta_resource, str) or not meta_resource.strip():
+            raise OAuthError(
+                f"Protected Resource Metadata missing required 'resource' field: {sanitize_url(prm_url)}"
+            )
+        canon_meta = canonicalize_resource_url(meta_resource)
+        try:
+            if _origin_tuple(canon_meta) != _origin_tuple(canonical):
                 raise OAuthError(
-                    f"Protected Resource Metadata resource path mismatch for '{sanitize_url(prm_url)}'."
+                    f"Protected Resource Metadata origin mismatch for '{sanitize_url(prm_url)}'."
                 )
+        except RemoteTransportError as exc:
+            raise OAuthError(str(exc)) from exc
+        meta_path = urlsplit(canon_meta).path
+        if meta_path and target_path != meta_path and not target_path.startswith(meta_path.rstrip("/") + "/"):
+            raise OAuthError(
+                f"Protected Resource Metadata resource path mismatch for '{sanitize_url(prm_url)}'."
+            )
 
         raw_servers = data.get("authorization_servers")
         if not isinstance(raw_servers, list) or not raw_servers:
@@ -544,6 +657,7 @@ def discover_authorization_server_metadata(
         issuer_url,
         allow_http_loopback=allow_http_loopback,
         allow_loopback_host=allow_loopback_host,
+        allow_query=False,
     )
     origin = _origin_string(issuer_url)
     path = urlsplit(issuer_url).path.rstrip("/")
@@ -568,16 +682,20 @@ def discover_authorization_server_metadata(
             raise OAuthError(f"Authorization Server Metadata returned HTTP {status}: {sanitize_url(meta_url)}")
         data = _parse_json_body(raw, meta_url)
         raw_issuer = data.get("issuer")
-        if isinstance(raw_issuer, str) and raw_issuer:
-            validate_oauth_endpoint_url(
-                raw_issuer,
-                allow_http_loopback=allow_http_loopback,
-                allow_loopback_host=allow_loopback_host,
+        if not isinstance(raw_issuer, str) or not raw_issuer.strip():
+            raise OAuthError(
+                f"Authorization server metadata missing required 'issuer' field at '{sanitize_url(meta_url)}'."
             )
-            if _normalize_issuer(raw_issuer) != expected_issuer:
-                raise OAuthError(
-                    f"Authorization server issuer mismatch at '{sanitize_url(meta_url)}'."
-                )
+        validate_oauth_endpoint_url(
+            raw_issuer,
+            allow_http_loopback=allow_http_loopback,
+            allow_loopback_host=allow_loopback_host,
+            allow_query=False,
+        )
+        if _normalize_issuer(raw_issuer) != expected_issuer:
+            raise OAuthError(
+                f"Authorization server issuer mismatch at '{sanitize_url(meta_url)}'."
+            )
         auth_ep = data.get("authorization_endpoint")
         token_ep = data.get("token_endpoint")
         if not isinstance(auth_ep, str) or not isinstance(token_ep, str):
@@ -768,6 +886,11 @@ def login_oauth(
     if client_id is not None and not client_id.strip():
         raise OAuthError("OAuth client_id must be a non-empty string.")
     target_is_loopback = is_loopback_host(urlsplit(canonical).hostname or "")
+    validate_oauth_endpoint_url(
+        canonical,
+        allow_http_loopback=target_is_loopback,
+        allow_loopback_host=target_is_loopback,
+    )
 
     www_auth = _probe_www_authenticate(canonical, timeout=http_timeout, ssl_context=ssl_context)
     effective_scope = scope
@@ -797,6 +920,8 @@ def login_oauth(
     result: dict[str, str | None] = {"code": None, "error": None}
 
     class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+        timeout = 5.0
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -809,7 +934,7 @@ def login_oauth(
                 return
             params = parse_qs(parsed.query, keep_blank_values=True)
             recv_state = (params.get("state") or [""])[0]
-            if not hmac.compare_digest(recv_state, state):
+            if not hmac.compare_digest(recv_state.encode("utf-8"), state.encode("utf-8")):
                 result["error"] = "OAuth callback state mismatch (possible CSRF)."
                 body = b"<html><body><h1>Authentication failed</h1><p>Invalid OAuth state parameter.</p></body></html>"
                 self.send_response(400)
@@ -850,8 +975,9 @@ def login_oauth(
             self.wfile.write(body)
             done_event.set()
 
-    class _CallbackServer(http.server.HTTPServer):
+    class _CallbackServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
+        daemon_threads = True
 
     cb_srv = _CallbackServer(("127.0.0.1", 0), _CallbackHandler)
     cb_port = cb_srv.server_address[1]
@@ -961,6 +1087,11 @@ def refresh_oauth_token(
         raise OAuthError("No refresh_token available for silent OAuth refresh.")
     canonical = canonicalize_resource_url(record.resource)
     target_is_loopback = is_loopback_host(urlsplit(canonical).hostname or "")
+    validate_oauth_endpoint_url(
+        canonical,
+        allow_http_loopback=target_is_loopback,
+        allow_loopback_host=target_is_loopback,
+    )
     token_ep = validate_oauth_endpoint_url(
         record.token_endpoint,
         allow_http_loopback=target_is_loopback,

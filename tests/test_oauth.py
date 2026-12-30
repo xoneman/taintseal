@@ -105,8 +105,10 @@ def test_token_store_permissions_atomic_write_and_redaction(tmp_path: Path) -> N
     assert dir_mode == 0o700
     assert file_mode == 0o600
 
-    # No stray temp files left behind
-    assert [p.name for p in store_path.parent.iterdir()] == ["oauth_tokens.json"]
+    # No stray temp files left behind (only store JSON and sibling lockfile allowed)
+    entries_names = {p.name for p in store_path.parent.iterdir()}
+    assert entries_names <= {"oauth_tokens.json", ".oauth_tokens.json.lock"}
+    assert "oauth_tokens.json" in entries_names
 
     loaded = store.get("https://api.example.com/mcp")
     assert loaded is not None
@@ -501,3 +503,193 @@ def test_oauth_rejects_http_non_loopback_redirects_and_ssrf_endpoints() -> None:
     assert 43 <= len(verifier) <= 128
     assert "=" not in challenge
     assert challenge == _s256(verifier)
+
+
+def test_gate2_fixes_non_loopback_http_ssrf_metadata_and_non_ascii_state(tmp_path: Path) -> None:
+    # Critical #1: plaintext non-loopback http:// MCP resource URL rejected before network I/O
+    store = OAuthTokenStore(tmp_path / "tokens.json")
+    with pytest.raises(OAuthError, match="HTTPS"):
+        discover_protected_resource_metadata("http://remote.example.com/mcp")
+    with pytest.raises(OAuthError, match="HTTPS"):
+        login_oauth("http://remote.example.com/mcp", store, open_browser=False)
+
+    # Critical #2: equivalent loopback / unspecified / non-canonical numeric IPv4 SSRF forms blocked
+    ssrf_urls = [
+        "https://127.0.0.2/token",
+        "https://0.0.0.0/token",
+        "https://[::ffff:127.0.0.1]/token",
+        "https://[0:0:0:0:0:0:0:1]/token",
+        "https://localhost./token",
+        "https://sub.localhost/token",
+        "https://2130706433/token",
+        "https://0x7f000001/token",
+        "https://0177.0.0.1/token",
+        "https://127.1/token",
+        "https://auth.example.com/tenant?x=1",  # Important #3: query string rejected on issuer
+    ]
+    for bad in ssrf_urls:
+        if "?x=1" in bad:
+            with pytest.raises(OAuthError):
+                discover_authorization_server_metadata(bad, timeout=1.0)
+        else:
+            with pytest.raises(OAuthError, match="loopback|HTTPS|numeric|invalid|canonical"):
+                validate_oauth_endpoint_url(bad, allow_http_loopback=False, allow_loopback_host=False)
+
+    # Important #3: missing/empty/non-string issuer or resource rejected fail-closed
+    mode = {"case": "no_issuer"}
+    base_holder: dict[str, str] = {}
+
+    class MissingFieldsHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if mode["case"] == "no_issuer":
+                body = json.dumps(
+                    {
+                        "authorization_endpoint": f"{base_holder['url']}/authorize",
+                        "token_endpoint": f"{base_holder['url']}/token",
+                        "code_challenge_methods_supported": ["S256"],
+                    }
+                ).encode("utf-8")
+            elif mode["case"] == "bad_issuer_type":
+                body = json.dumps(
+                    {
+                        "issuer": 123,
+                        "authorization_endpoint": f"{base_holder['url']}/authorize",
+                        "token_endpoint": f"{base_holder['url']}/token",
+                        "code_challenge_methods_supported": ["S256"],
+                    }
+                ).encode("utf-8")
+            elif mode["case"] == "no_resource":
+                body = json.dumps({"authorization_servers": [base_holder["url"]]}).encode("utf-8")
+            else:
+                body = json.dumps(
+                    {
+                        "resource": f"{base_holder['url']}/mcp",
+                        "authorization_servers": [base_holder["url"]],
+                    }
+                ).encode("utf-8")
+                if self.path.endswith("oauth-authorization-server"):
+                    body = json.dumps(
+                        {
+                            "issuer": base_holder["url"],
+                            "authorization_endpoint": f"{base_holder['url']}/authorize",
+                            "token_endpoint": f"{base_holder['url']}/token",
+                            "code_challenge_methods_supported": ["S256"],
+                        }
+                    ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, base_url = _start_server(MissingFieldsHandler)
+    base_holder["url"] = base_url
+    try:
+        for case in ("no_issuer", "bad_issuer_type"):
+            mode["case"] = case
+            with pytest.raises(OAuthError, match="issuer"):
+                discover_authorization_server_metadata(
+                    base_url, allow_http_loopback=True, allow_loopback_host=True, timeout=3.0
+                )
+        mode["case"] = "no_resource"
+        with pytest.raises(OAuthError, match="resource"):
+            discover_protected_resource_metadata(f"{base_url}/mcp", timeout=3.0)
+
+        # Important #6: non-ASCII state param returns 400 and fails closed immediately (no TypeError hang)
+        # AND an idle TCP socket must NOT block /callback!
+        import socket
+
+        mode["case"] = "good"
+        idle_sock_holder: list[socket.socket] = []
+
+        def _non_ascii_state_cb(auth_url: str) -> None:
+            q = {k: v[0] for k, v in parse_qs(urlsplit(auth_url).query).items()}
+            cb = urlsplit(q["redirect_uri"])
+            # Open an idle TCP connection first to prove ThreadingHTTPServer doesn't stall.
+            s = socket.create_connection((cb.hostname or "127.0.0.1", cb.port or 80), timeout=3.0)
+            idle_sock_holder.append(s)
+
+            def _hit() -> None:
+                st, _ = _http_get(f"{q['redirect_uri']}?code=abc&state=%C3%A9")
+                assert st == 400
+
+            threading.Thread(target=_hit, daemon=True).start()
+
+        try:
+            with pytest.raises(OAuthError, match="state"):
+                login_oauth(
+                    f"{base_url}/mcp",
+                    store,
+                    client_id="cid-nonascii",
+                    open_browser=False,
+                    login_timeout=5.0,
+                    on_authorize_url=_non_ascii_state_cb,
+                )
+        finally:
+            for s in idle_sock_holder:
+                s.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_gate2_fixes_token_store_symlink_flock_and_parent_chmod(tmp_path: Path) -> None:
+    # Important #9: symlink rejected fail-closed on read
+    secret_file = tmp_path / "secret.json"
+    secret_file.write_text('{"version":1,"entries":{}}', encoding="utf-8")
+    link_path = tmp_path / "oauth_tokens.json"
+    os.symlink(secret_file, link_path)
+    store_link = OAuthTokenStore(link_path)
+    with pytest.raises(OAuthStoreError, match="symlink|regular"):
+        store_link.get("https://api.example.com/mcp")
+
+    # Important #9: existing shared parent directory permissions MUST NOT be altered to 0700
+    shared_dir = tmp_path / "shared_dir"
+    shared_dir.mkdir()
+    os.chmod(shared_dir, 0o755)
+    store_shared = OAuthTokenStore(shared_dir / "oauth_tokens.json")
+    store_shared.save(
+        OAuthTokenRecord(
+            resource="https://api.example.com/mcp",
+            issuer="https://auth.example.com",
+            token_endpoint="https://auth.example.com/token",
+            client_id="cid",
+            access_token="tok-shared-1",
+        )
+    )
+    assert stat.S_IMODE(os.stat(shared_dir).st_mode) == 0o755
+    assert stat.S_IMODE(os.stat(shared_dir / "oauth_tokens.json").st_mode) == 0o600
+
+    # Important #4: cross-process concurrent saves preserve all entries (flock RMW)
+    import multiprocessing
+
+    mp_store_path = tmp_path / "mp_dir" / "oauth_tokens.json"
+
+    def _worker_save(path_str: str, idx: int) -> None:
+        s = OAuthTokenStore(Path(path_str))
+        s.save(
+            OAuthTokenRecord(
+                resource=f"https://srv-{idx}.example.com/mcp",
+                issuer="https://auth.example.com",
+                token_endpoint="https://auth.example.com/token",
+                client_id=f"cid-{idx}",
+                access_token=f"tok-mp-{idx}",
+            )
+        )
+
+    procs = [
+        multiprocessing.get_context("fork").Process(target=_worker_save, args=(str(mp_store_path), i))
+        for i in range(6)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=10)
+        assert p.exitcode == 0
+
+    mp_store = OAuthTokenStore(mp_store_path)
+    entries = mp_store.list_entries()
+    assert {e.resource for e in entries} == {f"https://srv-{i}.example.com/mcp" for i in range(6)}

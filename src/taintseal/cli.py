@@ -25,6 +25,8 @@ from taintseal.oauth import (
     OAuthStoreError,
     OAuthTokenStore,
     canonicalize_resource_url,
+    is_loopback_host,
+    validate_oauth_endpoint_url,
 )
 from taintseal.policy import dump_policy_yaml, load_lockfile, load_policy, save_lockfile
 from taintseal.proxy import MCPStdioProxy
@@ -394,6 +396,16 @@ def cmd_proxy_remote(
     if norm_auth == "oauth" and any(k.lower() == "authorization" for k in headers):
         typer.echo("Error: cannot combine --auth oauth with static Authorization header via --header-env.", err=True)
         raise typer.Exit(code=1)
+    if norm_auth == "oauth":
+        from urllib.parse import urlsplit
+
+        try:
+            canon_u = canonicalize_resource_url(url)
+            lb = is_loopback_host(urlsplit(canon_u).hostname or "")
+            validate_oauth_endpoint_url(canon_u, allow_http_loopback=lb, allow_loopback_host=lb)
+        except OAuthError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
     if not policy.exists():
         typer.echo(f"Error: policy file not found: {policy}", err=True)
         raise typer.Exit(code=1)
@@ -568,6 +580,15 @@ def cmd_audit_verify(
     raise typer.Exit(code=1)
 
 
+def _precheck_audit_log_path(log_path: Path) -> None:
+    """Validate existing audit.jsonl tail integrity without creating any new files."""
+    if log_path.exists():
+        with open(log_path, "rb") as fh:
+            AuditLogger._read_last_hash(fh)
+    elif log_path.parent.exists() and not os.access(log_path.parent, os.W_OK):
+        raise OSError(f"Audit log directory is not writable: {log_path.parent}")
+
+
 @auth_app.command("login")
 def cmd_auth_login(
     url: str = typer.Option(..., "--url", help="Remote MCP server URL to authenticate against."),
@@ -618,7 +639,15 @@ def cmd_auth_login(
             raise typer.Exit(code=1)
         client_secret = raw_secret
 
+    log_path = log or _default_log()
     store = OAuthTokenStore(token_store)
+    try:
+        prev_entries = store.snapshot_entries()
+        _precheck_audit_log_path(log_path)
+    except (OAuthStoreError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
     from taintseal import oauth as oauth_mod
 
     try:
@@ -637,22 +666,30 @@ def cmd_auth_login(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1)
 
-    audit = AuditLogger(log or _default_log())
-    audit.append(
-        AuditEntry(
-            timestamp=time.time(),
-            session_key="system",
-            profile="system",
-            server="taintseal",
-            tool="auth.login",
-            args_digest=compute_args_digest({"resource": rec.resource, "issuer": rec.issuer}),
-            state_before={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
-            state_after={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
-            decision=DecisionAction.ALLOW,
-            matched_rule="oauth-login",
-            reason=f"OAuth 2.1 login succeeded for {sanitize_url(rec.resource)} (client_id={rec.client_id}).",
+    try:
+        audit = AuditLogger(log_path)
+        audit.append(
+            AuditEntry(
+                timestamp=time.time(),
+                session_key="system",
+                profile="system",
+                server="taintseal",
+                tool="auth.login",
+                args_digest=compute_args_digest({"resource": rec.resource, "issuer": rec.issuer}),
+                state_before={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                state_after={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                decision=DecisionAction.ALLOW,
+                matched_rule="oauth-login",
+                reason=f"OAuth 2.1 login succeeded for {sanitize_url(rec.resource)} (client_id={rec.client_id}).",
+            )
         )
-    )
+    except Exception as exc:
+        try:
+            store.restore_entries(prev_entries)
+        except Exception:
+            pass
+        typer.echo(f"Error: failed to write audit log (rolled back login): {exc}", err=True)
+        raise typer.Exit(code=1)
     console.print(f"[green]Authenticated:[/green] {rec.resource} (stored securely with 0600 permissions).")
 
 
@@ -717,7 +754,15 @@ def cmd_auth_logout(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1)
 
+    log_path = log or _default_log()
     store = OAuthTokenStore(token_store)
+    try:
+        prev_entries = store.snapshot_entries()
+        _precheck_audit_log_path(log_path)
+    except (OAuthStoreError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
     try:
         if all_entries:
             removed = store.clear()
@@ -730,20 +775,29 @@ def cmd_auth_logout(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1)
 
-    audit = AuditLogger(log or _default_log())
-    audit.append(
-        AuditEntry(
-            timestamp=time.time(),
-            session_key="system",
-            profile="system",
-            server="taintseal",
-            tool="auth.logout",
-            args_digest=compute_args_digest({"target": target_desc, "removed": removed}),
-            state_before={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
-            state_after={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
-            decision=DecisionAction.ALLOW,
-            matched_rule="oauth-logout",
-            reason=f"OAuth logout target={target_desc} removed={removed}.",
+    try:
+        audit = AuditLogger(log_path)
+        audit.append(
+            AuditEntry(
+                timestamp=time.time(),
+                session_key="system",
+                profile="system",
+                server="taintseal",
+                tool="auth.logout",
+                args_digest=compute_args_digest({"target": target_desc, "removed": removed}),
+                state_before={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                state_after={"integrity": "TRUSTED", "confidentiality": "PUBLIC"},
+                decision=DecisionAction.ALLOW,
+                matched_rule="oauth-logout",
+                reason=f"OAuth logout target={target_desc} removed={removed}.",
+            )
         )
-    )
+    except Exception as exc:
+        try:
+            if removed > 0:
+                store.restore_entries(prev_entries)
+        except Exception:
+            pass
+        typer.echo(f"Error: failed to write audit log (rolled back logout): {exc}", err=True)
+        raise typer.Exit(code=1)
     console.print(f"Removed {removed} OAuth login(s).")

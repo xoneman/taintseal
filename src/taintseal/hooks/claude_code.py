@@ -58,6 +58,7 @@ def _validate_proxy_remote_args(args: list[str]) -> bool:
     policy_val: str | None = None
     auth_val: str | None = None
     token_store_val: str | None = None
+    has_static_auth_header = False
     i = 1
     while i < len(args):
         tok = args[i]
@@ -94,6 +95,12 @@ def _validate_proxy_remote_args(args: list[str]) -> bool:
             if token_store_val is not None or not val.strip():
                 return False
             token_store_val = val
+        elif flag == "--header-env":
+            if "=" not in val:
+                return False
+            hdr_name = val.split("=", 1)[0].strip().lower()
+            if hdr_name == "authorization":
+                has_static_auth_header = True
 
     if not url_val or not policy_val or not policy_val.strip():
         return False
@@ -101,6 +108,18 @@ def _validate_proxy_remote_args(args: list[str]) -> bool:
         validate_remote_url(url_val)
     except RemoteTransportError:
         return False
+    if auth_val == "oauth":
+        if has_static_auth_header:
+            return False
+        from urllib.parse import urlsplit
+
+        from taintseal.oauth import OAuthError, is_loopback_host, validate_oauth_endpoint_url
+
+        lb = is_loopback_host(urlsplit(url_val).hostname or "")
+        try:
+            validate_oauth_endpoint_url(url_val, allow_http_loopback=lb, allow_loopback_host=lb)
+        except OAuthError:
+            return False
     return True
 
 

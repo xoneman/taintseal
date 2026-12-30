@@ -282,6 +282,21 @@ def wrap_mcp_config(
         if not has_headers:
             cached_oauth = oauth_store.has_token(raw_url)
             if include_remote_oauth or cached_oauth:
+                from urllib.parse import urlsplit
+
+                from taintseal.oauth import (
+                    OAuthError,
+                    canonicalize_resource_url,
+                    is_loopback_host,
+                    validate_oauth_endpoint_url,
+                )
+
+                try:
+                    canon_u = canonicalize_resource_url(raw_url)
+                    lb = is_loopback_host(urlsplit(canon_u).hostname or "")
+                    validate_oauth_endpoint_url(canon_u, allow_http_loopback=lb, allow_loopback_host=lb)
+                except OAuthError as exc:
+                    raise ValueError(f"Remote MCP server '{name}': {exc}") from exc
                 auth_flag = "oauth"
                 hdrs: dict[str, str] = {}
             elif include_remote_no_auth:
