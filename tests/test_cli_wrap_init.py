@@ -912,3 +912,76 @@ def test_cli_wrap_unwrap_cursor_and_codex_and_hook_commands(tmp_path: Path) -> N
     assert json.loads(res_cdx.output)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
+def test_v1_4b_minors_cli_client_secret_env_logout_all_and_bad_token_store(tmp_path: Path, monkeypatch) -> None:
+    from taintseal.oauth import OAuthTokenRecord, OAuthTokenStore
+
+    tok_store = tmp_path / "tokens.json"
+    log_path = tmp_path / "audit.jsonl"
+    tok_dir = tmp_path / "a_dir"
+    tok_dir.mkdir()
+
+    # Minor #13: empty or directory --token-store rejected up front with exit 1 and zero stray files
+    for bad_ts in ("", "   ", str(tok_dir)):
+        res_bad = runner.invoke(app, ["auth", "status", "--token-store", bad_ts])
+        assert res_bad.exit_code == 1
+        res_bad_out = runner.invoke(app, ["auth", "logout", "--all", "--token-store", bad_ts, "--log", str(log_path)])
+        assert res_bad_out.exit_code == 1
+        assert not log_path.exists()
+
+    # Minor #16: cmd_auth_login forwards --client-secret-env secret without echoing it, then logout --all clears all
+    captured_secret: list[str | None] = []
+    client_secret = "cs-env-never-leak-9988"
+    monkeypatch.setenv("TAINTSEAL_TEST_CS", client_secret)
+
+    def _fake_login(url, store, **kwargs):
+        captured_secret.append(kwargs.get("client_secret"))
+        rec = OAuthTokenRecord(
+            resource=url,
+            issuer="https://auth.example.com",
+            token_endpoint="https://auth.example.com/token",
+            client_id=kwargs["client_id"],
+            access_token="at-fake-1",
+            refresh_token="rt-fake-1",
+        )
+        return store.save(rec)
+
+    monkeypatch.setattr("taintseal.oauth.login_oauth", _fake_login)
+    res_in = runner.invoke(
+        app,
+        [
+            "auth",
+            "login",
+            "--url",
+            "https://api.example.com/mcp",
+            "--client-id",
+            "pre-cid",
+            "--client-secret-env",
+            "TAINTSEAL_TEST_CS",
+            "--no-browser",
+            "--token-store",
+            str(tok_store),
+            "--log",
+            str(log_path),
+        ],
+    )
+    assert res_in.exit_code == 0, res_in.output
+    assert captured_secret == [client_secret]
+    assert client_secret not in res_in.output
+    assert client_secret not in log_path.read_text(encoding="utf-8")
+
+    # Seed second entry and verify logout --all clears both and keeps audit chain valid
+    OAuthTokenStore(tok_store).save(
+        OAuthTokenRecord(
+            resource="https://second.example.com/mcp",
+            issuer="https://auth2.example.com",
+            token_endpoint="https://auth2.example.com/token",
+            client_id="cid2",
+            access_token="at-fake-2",
+        )
+    )
+    res_all = runner.invoke(app, ["auth", "logout", "--all", "--token-store", str(tok_store), "--log", str(log_path)])
+    assert res_all.exit_code == 0, res_all.output
+    assert "Removed 2" in res_all.output
+    assert runner.invoke(app, ["audit", "verify", "--log", str(log_path)]).exit_code == 0
+
+

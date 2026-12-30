@@ -456,15 +456,13 @@ def test_docs_presets_token_prefix_and_status_shas_single_source_of_truth() -> N
         assert dangling == [], f"Dangling commit SHAs in docs/STATUS.md: {dangling}"
 
 
-def test_remote_proxy_stdlib_and_tls_safety_invariants() -> None:
+def _assert_stdlib_and_tls_safety(module_path: Path) -> None:
     import ast
 
-    root = Path(__file__).resolve().parent.parent
-    rp_path = root / "src" / "taintseal" / "remote_proxy.py"
-    tree = ast.parse(rp_path.read_text(encoding="utf-8"), filename=str(rp_path))
+    tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
     stdlib = sys.stdlib_module_names
 
-    forbidden_imports = {"subprocess"}
+    forbidden_imports = {"subprocess", "importlib"}
     forbidden_dotted: list[str] = []
     forbidden_calls: list[str] = []
     forbidden_tls: list[str] = []
@@ -489,8 +487,8 @@ def test_remote_proxy_stdlib_and_tls_safety_invariants() -> None:
             if node.level == 0 and top and top not in stdlib and top != "taintseal":
                 forbidden_dotted.append(f"non-stdlib:{mod}")
         elif isinstance(node, ast.Attribute):
-            if node.attr == "CERT_NONE":
-                forbidden_tls.append("CERT_NONE")
+            if node.attr in {"CERT_NONE", "_create_unverified_context"}:
+                forbidden_tls.append(node.attr)
             if isinstance(node.value, ast.Name) and f"{node.value.id}.{node.attr}" in {
                 "os.system",
                 "os.popen",
@@ -505,64 +503,41 @@ def test_remote_proxy_stdlib_and_tls_safety_invariants() -> None:
                     and node.value.value is False
                 ):
                     forbidden_tls.append("check_hostname=False")
+                if (
+                    isinstance(target, ast.Attribute)
+                    and target.attr == "verify_mode"
+                    and isinstance(node.value, ast.Constant)
+                    and node.value.value in (0, False)
+                ):
+                    forbidden_tls.append("verify_mode=0")
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Attribute)
+                and node.target.attr == "check_hostname"
+                and isinstance(node.value, ast.Constant)
+                and node.value.value is False
+            ):
+                forbidden_tls.append("check_hostname=False")
+            if (
+                isinstance(node.target, ast.Attribute)
+                and node.target.attr == "verify_mode"
+                and isinstance(node.value, ast.Constant)
+                and node.value.value in (0, False)
+            ):
+                forbidden_tls.append("verify_mode=0")
 
-    assert forbidden_dotted == [], f"Forbidden imports in remote_proxy.py: {forbidden_dotted}"
-    assert forbidden_calls == [], f"Forbidden calls in remote_proxy.py: {forbidden_calls}"
-    assert forbidden_tls == [], f"Forbidden TLS settings in remote_proxy.py: {forbidden_tls}"
+    assert forbidden_dotted == [], f"Forbidden imports in {module_path.name}: {forbidden_dotted}"
+    assert forbidden_calls == [], f"Forbidden calls in {module_path.name}: {forbidden_calls}"
+    assert forbidden_tls == [], f"Forbidden TLS settings in {module_path.name}: {forbidden_tls}"
+
+
+def test_remote_proxy_stdlib_and_tls_safety_invariants() -> None:
+    root = Path(__file__).resolve().parent.parent
+    _assert_stdlib_and_tls_safety(root / "src" / "taintseal" / "remote_proxy.py")
 
 
 def test_oauth_module_stdlib_and_tls_safety_invariants() -> None:
-    import ast
-
     root = Path(__file__).resolve().parent.parent
-    oauth_path = root / "src" / "taintseal" / "oauth.py"
-    tree = ast.parse(oauth_path.read_text(encoding="utf-8"), filename=str(oauth_path))
-    stdlib = sys.stdlib_module_names
-
-    forbidden_imports = {"subprocess"}
-    forbidden_dotted: list[str] = []
-    forbidden_calls: list[str] = []
-    forbidden_tls: list[str] = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top = alias.name.split(".", 1)[0]
-                if alias.name == "urllib.request" or alias.name.startswith("urllib.request."):
-                    forbidden_dotted.append(alias.name)
-                if top in forbidden_imports:
-                    forbidden_dotted.append(alias.name)
-                if top not in stdlib and top != "taintseal":
-                    forbidden_dotted.append(f"non-stdlib:{alias.name}")
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            top = mod.split(".", 1)[0] if mod else ""
-            if mod == "urllib.request" or mod.startswith("urllib.request."):
-                forbidden_dotted.append(mod)
-            if top in forbidden_imports:
-                forbidden_dotted.append(mod)
-            if node.level == 0 and top and top not in stdlib and top != "taintseal":
-                forbidden_dotted.append(f"non-stdlib:{mod}")
-        elif isinstance(node, ast.Attribute):
-            if node.attr == "CERT_NONE":
-                forbidden_tls.append("CERT_NONE")
-            if isinstance(node.value, ast.Name) and f"{node.value.id}.{node.attr}" in {
-                "os.system",
-                "os.popen",
-            }:
-                forbidden_calls.append(f"{node.value.id}.{node.attr}")
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "check_hostname"
-                    and isinstance(node.value, ast.Constant)
-                    and node.value.value is False
-                ):
-                    forbidden_tls.append("check_hostname=False")
-
-    assert forbidden_dotted == [], f"Forbidden imports in oauth.py: {forbidden_dotted}"
-    assert forbidden_calls == [], f"Forbidden calls in oauth.py: {forbidden_calls}"
-    assert forbidden_tls == [], f"Forbidden TLS settings in oauth.py: {forbidden_tls}"
+    _assert_stdlib_and_tls_safety(root / "src" / "taintseal" / "oauth.py")
 
 

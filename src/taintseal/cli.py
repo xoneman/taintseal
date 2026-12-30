@@ -14,6 +14,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from taintseal import __version__
 from taintseal.audit import AuditLogger, compute_args_digest, verify_audit_log
@@ -242,6 +243,7 @@ def cmd_wrap(
         typer.echo("Error: specify at least one of --mcp, --claude-code, --cursor, or --codex.", err=True)
         raise typer.Exit(code=1)
     if mcp is not None:
+        _validate_token_store_option(token_store)
         if not mcp.exists():
             typer.echo(f"Error: MCP config file not found: {mcp}", err=True)
             raise typer.Exit(code=1)
@@ -417,6 +419,7 @@ def cmd_proxy_remote(
             err=True,
         )
         raise typer.Exit(code=1)
+    _validate_token_store_option(token_store)
     if not math.isfinite(timeout) or timeout <= 0:
         typer.echo("Error: --timeout must be a finite positive number.", err=True)
         raise typer.Exit(code=1)
@@ -658,6 +661,19 @@ def cmd_audit_verify(
     raise typer.Exit(code=1)
 
 
+def _validate_token_store_option(token_store: Path | None) -> Path | None:
+    if token_store is None:
+        return None
+    raw = str(token_store)
+    if not raw or not raw.strip():
+        typer.echo("Error: --token-store must be a non-empty file path.", err=True)
+        raise typer.Exit(code=1)
+    if token_store.exists() and token_store.is_dir():
+        typer.echo(f"Error: --token-store path is a directory, expected a file: {token_store}", err=True)
+        raise typer.Exit(code=1)
+    return token_store
+
+
 def _precheck_audit_log_path(log_path: Path) -> None:
     """Validate existing audit.jsonl tail integrity without creating any new files."""
     if log_path.exists():
@@ -717,6 +733,7 @@ def cmd_auth_login(
             raise typer.Exit(code=1)
         client_secret = raw_secret
 
+    _validate_token_store_option(token_store)
     log_path = log or _default_log()
     store = OAuthTokenStore(token_store)
     try:
@@ -738,7 +755,7 @@ def cmd_auth_login(
             open_browser=not no_browser,
             login_timeout=timeout,
             http_timeout=http_timeout,
-            on_authorize_url=lambda auth_url: console.print(f"Open authorization URL:\n{auth_url}"),
+            on_authorize_url=lambda auth_url: typer.echo(f"Open authorization URL:\n{auth_url}"),
         )
     except OAuthError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -778,6 +795,7 @@ def cmd_auth_status(
     token_store: Optional[Path] = typer.Option(None, "--token-store", help="Custom OAuth token store path."),
 ) -> None:
     """Display redacted OAuth 2.1 login status without exposing secrets."""
+    _validate_token_store_option(token_store)
     store = OAuthTokenStore(token_store)
     try:
         if url is not None:
@@ -804,9 +822,9 @@ def cmd_auth_status(
     table.add_column("Expired")
     for s in summaries:
         table.add_row(
-            str(s["resource"]),
-            str(s["issuer"]),
-            str(s["client_id"]),
+            Text(str(s["resource"])),
+            Text(str(s["issuer"])),
+            Text(str(s["client_id"])),
             "yes" if s["has_refresh_token"] else "no",
             "yes" if s["expired"] else "no",
         )
@@ -832,6 +850,7 @@ def cmd_auth_logout(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1)
 
+    _validate_token_store_option(token_store)
     log_path = log or _default_log()
     store = OAuthTokenStore(token_store)
     try:

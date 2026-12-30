@@ -608,3 +608,21 @@ def test_hook_strict_common_deferral_rejects_spoofed_proxy_and_remote_flags(tmp_
             assert "deferred" not in out["hookSpecificOutput"]["permissionDecisionReason"].lower()
     finally:
         store.close()
+
+
+def test_wrap_with_corrupt_token_store_fails_atomically(tmp_path: Path) -> None:
+    orig = {"mcpServers": {"saas": {"type": "http", "url": "https://saas.example.com/mcp"}}}
+    orig_text = json.dumps(orig, indent=2) + "\n"
+    mcp_path = tmp_path / ".mcp.json"
+    policy_path = tmp_path / "agent-policy.yaml"
+    tok_path = tmp_path / "oauth_tokens.json"
+    mcp_path.write_text(orig_text, encoding="utf-8")
+    policy_path.write_text("version: '1'\n", encoding="utf-8")
+    tok_path.write_text("{corrupt", encoding="utf-8")
+
+    from taintseal.oauth import OAuthStoreError
+
+    with pytest.raises(OAuthStoreError):
+        wrap_mcp_config(mcp_path, policy_path, token_store=tok_path)
+    assert mcp_path.read_text(encoding="utf-8") == orig_text
+    assert not (tmp_path / ".mcp.json.bak").exists()
