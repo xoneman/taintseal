@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import subprocess
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -14,10 +13,8 @@ import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from action.pr_comment import diff_reports, render_pr_comment_markdown
-from taintseal.audit import AuditLogger, compute_args_digest, verify_audit_log
+from taintseal.audit import AuditLogger, compute_args_digest
 from taintseal.classifiers import classify_tool_call
-from taintseal.cli import app
 from taintseal.engine import PolicyEngine
 from taintseal.hooks.claude_code import handle_claude_code_hook
 from taintseal.models import (
@@ -29,20 +26,17 @@ from taintseal.models import (
     Integrity,
     Lockfile,
     PolicyConfig,
-    PolicyRuleOverride,
     ProfilePolicy,
     ProvenanceRecord,
-    StaticPin,
     ToolPolicy,
 )
 from taintseal.policy import canonical_tool_schema_hash, load_policy
 from taintseal.presets import get_builtin_presets
 from taintseal.proxy import MCPStdioProxy
-from taintseal.scanner.graph import analyze_profiles, extract_static_pins, render_sarif
+from taintseal.scanner.graph import analyze_profiles, render_sarif
 from taintseal.scanner.init_gen import (
     generate_starter_policy_and_lock,
     install_claude_code_hooks,
-    wrap_mcp_config,
 )
 from taintseal.scanner.mcp_config import DiscoveredProfile, DiscoveredServer, DiscoveredTool, _parse_mcp_servers_json, _detect_server_pin
 from taintseal.scanner.python_ast import scan_python_repo
@@ -80,7 +74,6 @@ class _PipePair:
 def test_c1_wildcard_tool_lookup_and_introspect_preserves_presets(tmp_path: Path):
     ws = tmp_path / "ws"
     ws.mkdir()
-    presets = get_builtin_presets()
     policy = PolicyConfig(
         defaults=DefaultsConfig(mode="enforce", allow_unpinned=True),
         profiles={
@@ -426,7 +419,7 @@ def test_i2_permissions_and_sdk_closes_store(tmp_path: Path):
     with TaintSession(policy, db_path=db, audit_path=log, workspace_root=tmp_path) as sess:
         st = sess.store
     # After exit, connection should be closed
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.ProgrammingError):
         st.get_state("after-close")
 
 

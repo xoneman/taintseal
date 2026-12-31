@@ -427,7 +427,10 @@ class MCPStdioProxy:
             stderr=sys.stderr,
             limit=_MAX_FRAME_BYTES,
         )
-        assert proc.stdin is not None and proc.stdout is not None
+        child_stdin = proc.stdin
+        child_stdout = proc.stdout
+        if child_stdin is None or child_stdout is None:
+            raise RuntimeError(f"MCP child pipes unavailable for server '{self.server_name}'.")
 
         async def pump_host_to_child() -> None:
             try:
@@ -439,17 +442,17 @@ class MCPStdioProxy:
                     await self._dispatch_actions(
                         self._interceptor.handle_host_raw(line),
                         host_stdout,
-                        proc.stdin,
+                        child_stdin,
                     )
             finally:
                 try:
-                    proc.stdin.close()
+                    child_stdin.close()
                 except Exception:
                     pass
 
         async def pump_child_to_host() -> None:
             while True:
-                raw = await proc.stdout.readline()
+                raw = await child_stdout.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
@@ -463,7 +466,7 @@ class MCPStdioProxy:
                 await self._dispatch_actions(
                     self._interceptor.handle_server_payload(msg),
                     host_stdout,
-                    proc.stdin,
+                    child_stdin,
                 )
 
         host_task = asyncio.create_task(pump_host_to_child())

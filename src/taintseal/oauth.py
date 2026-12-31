@@ -241,7 +241,7 @@ class OAuthTokenRecord:
     token_endpoint: str
     client_id: str
     access_token: str
-    token_type: str = "Bearer"
+    token_type: str = "Bearer"  # noqa: S105  # OAuth 2.1 Bearer scheme identifier
     refresh_token: str | None = None
     client_secret: str | None = None
     scope: str | None = None
@@ -332,7 +332,7 @@ def _validate_record_fields(rec: OAuthTokenRecord) -> OAuthTokenRecord:
         token_endpoint=rec.token_endpoint,
         client_id=rec.client_id,
         access_token=rec.access_token,
-        token_type="Bearer",
+        token_type="Bearer",  # noqa: S106  # OAuth 2.1 Bearer scheme identifier
         refresh_token=rec.refresh_token,
         client_secret=rec.client_secret,
         scope=rec.scope,
@@ -1119,7 +1119,8 @@ def login_oauth(
         if result["error"] is not None:
             raise OAuthError(result["error"])
         code = result["code"]
-        assert code is not None
+        if code is None:
+            raise OAuthError("OAuth callback completed without an authorization code.")
     finally:
         if cb_thread is not None and cb_thread.is_alive():
             cb_srv.shutdown()
@@ -1154,7 +1155,7 @@ def login_oauth(
         token_endpoint=as_meta.token_endpoint,
         client_id=resolved_client_id,
         access_token=access_token,
-        token_type="Bearer",
+        token_type="Bearer",  # noqa: S106  # OAuth 2.1 Bearer scheme identifier
         refresh_token=refresh_token,
         client_secret=resolved_client_secret,
         scope=final_scope,
@@ -1207,7 +1208,7 @@ def refresh_oauth_token(
         token_endpoint=token_ep,
         client_id=record.client_id,
         access_token=access_token,
-        token_type="Bearer",
+        token_type="Bearer",  # noqa: S106  # OAuth 2.1 Bearer scheme identifier
         refresh_token=refresh_token,
         client_secret=record.client_secret,
         scope=scope,

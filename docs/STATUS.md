@@ -9,7 +9,7 @@
 **Last Updated:** 2026-12-31
 **Branch:** `main`
 **Remote:** `https://github.com/xoneman/taintseal` (public)
-**Test Suite:** `.venv/bin/python -m pytest -v` → **332 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **20** in `tests/test_remote_proxy.py`, **10** in `tests/test_remote_wrap_hook.py`, **7** in `tests/test_oauth.py`, **14** in `tests/test_cli_wrap_init.py`, **3** in `tests/test_hooks_multi_host.py`, **6** in `tests/test_audit_v0_2_0_fixes.py`, **11** in `tests/test_github_action.py`)
+**Test Suite:** `.venv/bin/python -m pytest -v` → **334 passed** (including **79** in `tests/test_bypass_benchmark.py`, **41** in `tests/test_scanner_ts_js.py`, **8** in `tests/test_scanner_v1_3_py_crossmod.py`, **20** in `tests/test_remote_proxy.py`, **10** in `tests/test_remote_wrap_hook.py`, **7** in `tests/test_oauth.py`, **14** in `tests/test_cli_wrap_init.py`, **3** in `tests/test_hooks_multi_host.py`, **6** in `tests/test_audit_v0_2_0_fixes.py`, **13** in `tests/test_github_action.py`)
 
 ## Completed Milestones
 
@@ -164,6 +164,10 @@
 - **V1.4b deferred minors #10–#16**: Closed raw `resource_metadata` userinfo checks, strict `_validate_record_fields`, `_sanitize_error_code`, `_validate_token_store_option`, duplicate callback param rejection, and strengthened shared `_assert_stdlib_and_tls_safety` AST guardrail in `tests/test_github_action.py`.
 - **Two-angle independent release security audit (`tests/test_audit_v0_2_0_fixes.py`)**: Two fresh independent auditors reviewed both the V1.4c diff and the full `v0.1.2..HEAD` release surface; **all** Critical and Important findings (exact-key alias matching, hardened MCP deferral rejecting dangerous `env`/`--db`/`--log`/`--session` overrides, JSON-RPC response/ID/schema-lock hardening in `MCPMessageInterceptor`, `O_NOFOLLOW` + `S_ISREG` + `fchmod 0600` across state/audit/OAuth lock files, link-local/metadata IP blocking, atomic `wrap`/`unwrap` writes, `shlex.split` hook markers, Claude Code `PostToolUse` `tool_response`/`tool_output` & MCP embedded resource extraction, `classifiers.py` fail-closed leaf caps, MySQL `#` comment dual-pass scanning, `mcp_config.py`/`python_ast.py` `1 MiB`/symlink bounds, `remote_proxy.py` backslash/`Semaphore(64)` bounds, `approve`/`session reset` audit prechecks, and Markdown/Mermaid escaping) were fixed via TDD.
 
+### CI & Pre-Release Gate Hardening (Post-`v0.2.0`)
+- **Expanded CI & Release matrix (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Added `lint-and-typecheck` (`ruff` + `mypy`), expanded `test` to `ubuntu-latest` × Python `3.11`/`3.12`/`3.13` plus `macos-latest` × Python `3.12` (with dual-mode `python -m pytest` smoke), added `package-smoke` running `scripts/verify_package_smoke.py` on both built `.whl` and `.tar.gz` distributions in clean virtualenvs (outside repo root, running `run_demo.py --json` and 3-host `init → wrap → hook → audit verify → unwrap`), added fail-fast `GITHUB_REF_NAME` vs version parity in `release.yml`, and added post-publish `verify-pypi` live install verification.
+- **Automated doc, CLI & AST invariants (`tests/test_github_action.py`)**: Enforced `README.md` action ref and `SECURITY.md` supported-version parity, CLI-to-README subcommand parity (EN + ZH), unconditional shallow-clone safety (zero 7-hex backticked SHAs in `docs/STATUS.md`), and extended stdlib/TLS/`eval`/`exec`/`pickle` AST invariants to `hooks/*.py`, `parsers.py`, and `value_taint.py`.
+
 ## Codebase Architecture Map
 
 **Total:** **19,638 LOC** (`src/taintseal/`, `action/`, `scripts/`) · **15,466 LOC** (`tests/`, **332 passed**)
@@ -212,7 +216,7 @@
 **最后更新：** 2026-12-31  
 **分支：** `main`  
 **远端：** `https://github.com/xoneman/taintseal`（公开仓库）  
-**测试套件：** `.venv/bin/python -m pytest -v` → **332 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **20** 条、`tests/test_remote_wrap_hook.py` **10** 条、`tests/test_oauth.py` **7** 条、`tests/test_cli_wrap_init.py` **14** 条、`tests/test_hooks_multi_host.py` **3** 条、`tests/test_audit_v0_2_0_fixes.py` **6** 条、`tests/test_github_action.py` **11** 条）
+**测试套件：** `.venv/bin/python -m pytest -v` → **334 passed**（含 `tests/test_bypass_benchmark.py` **79** 条、`tests/test_scanner_ts_js.py` **41** 条、`tests/test_scanner_v1_3_py_crossmod.py` **8** 条、`tests/test_remote_proxy.py` **20** 条、`tests/test_remote_wrap_hook.py` **10** 条、`tests/test_oauth.py` **7** 条、`tests/test_cli_wrap_init.py` **14** 条、`tests/test_hooks_multi_host.py` **3** 条、`tests/test_audit_v0_2_0_fixes.py` **6** 条、`tests/test_github_action.py` **13** 条）
 
 ### 已完成里程碑
 
@@ -334,6 +338,10 @@
 - **Cursor 与 OpenAI Codex CLI 原生 Hook**：新增 `src/taintseal/hooks/cursor.py`（`taintseal hook cursor`，`.cursor/hooks.json` 默认 `failClosed: true` 并兼容 legacy Shell/文件/MCP 事件）与 `src/taintseal/hooks/codex.py`（`taintseal hook codex`，`.codex/hooks.json` 默认 `".*"` matcher 与 `tool_output` → `R3-VALUE` 捕获），以及 `taintseal wrap/unwrap --cursor --codex`（按宿主自动选用 `ide:claude-code` / `ide:cursor` / `ide:codex` 默认 Profile）。
 - **关闭 V1.4b 遗留 minor #10–#16**：补齐原始 `resource_metadata` userinfo 校验、严格 `_validate_record_fields`、`_sanitize_error_code`、`_validate_token_store_option`、回调重复参数拒收，并在 `tests/test_github_action.py` 加固共享 `_assert_stdlib_and_tls_safety` AST 门禁。
 - **两轮独立发布安全审计修复（`tests/test_audit_v0_2_0_fixes.py`）**：两位独立审计员分别审查了 V1.4c 变更与全量 `v0.1.2..HEAD` 发布面；**全部** Critical 与 Important 项（精确键别名匹配、加固 MCP 去重拒绝危险 `env`/`--db`/`--log`/`--session` 覆盖、`MCPMessageInterceptor` 响应/ID/Schema 锁加固、`state.db`/`audit.jsonl`/OAuth 锁文件 `O_NOFOLLOW` + `S_ISREG` + `fchmod 0600`、链路本地/元数据 IP 阻断、`wrap`/`unwrap` 原子写入、`shlex.split` Hook 标识、Claude Code `PostToolUse` `tool_response`/`tool_output` 与 MCP 内嵌资源提取、`classifiers.py` 截断 Fail-Closed、MySQL `#` 注释双遍扫描、`mcp_config.py`/`python_ast.py` `1 MiB` 与越界符号链接防护、`remote_proxy.py` 反斜杠与 `Semaphore(64)` 限流、`approve`/`session reset` 审计预校验及 Markdown/Mermaid 转义）均已按 TDD 修复。
+
+#### CI 与发版前门禁加固（`v0.2.0` 后）
+- **扩展 CI 与 Release 矩阵（`.github/workflows/ci.yml`、`.github/workflows/release.yml`）**：新增 `lint-and-typecheck`（`ruff` + `mypy`），`test` 矩阵扩至 `ubuntu-latest` × Python `3.11`/`3.12`/`3.13` + `macos-latest` × Python `3.12`（含双模式 `python -m pytest` 冒烟），新增 `package-smoke` 在全新隔离虚拟环境中通过 `scripts/verify_package_smoke.py` 验证 `.whl` 与 `.tar.gz`（含仓库外路径、`run_demo.py --json` 及三宿主 `init → wrap → hook → audit verify → unwrap` 闭环），在 `release.yml` 新增 `GITHUB_REF_NAME` 与版本号一致性校验及发布后 `verify-pypi` 公网安装验证。
+- **扩展文档、CLI 与 AST 自动化门禁（`tests/test_github_action.py`）**：强制校验 `README.md` Action 版本与 `SECURITY.md` 维护版本对齐、CLI 子命令与中英文 `README.md` 一一对应、无条件浅克隆安全（禁止 `docs/STATUS.md` 出现 7 位短 SHA），并将 stdlib/TLS/`eval`/`exec`/`pickle` AST 安全不变量扩展至 `hooks/*.py`、`parsers.py` 与 `value_taint.py`。
 
 ### 代码库架构地图
 

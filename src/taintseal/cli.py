@@ -950,7 +950,8 @@ def cmd_auth_logout(
             removed = store.clear()
             target_desc = "all"
         else:
-            assert canonical is not None
+            if canonical is None:
+                raise RuntimeError("Missing canonical OAuth resource URL for logout.")
             removed = 1 if store.delete(canonical) else 0
             target_desc = sanitize_url(canonical)
     except OAuthStoreError as exc:

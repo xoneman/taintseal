@@ -1687,6 +1687,7 @@ def _find_package_info(
         if pkg_json.is_file():
             try:
                 resolved = pkg_json.resolve(strict=True)
+                result: tuple[Path, str | None]
                 if not resolved.is_relative_to(root_res):
                     result = (cur, None)
                 else:

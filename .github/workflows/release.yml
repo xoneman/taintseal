@@ -20,8 +20,31 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build and test tools
-        run: pip install -e . pytest pytest-asyncio build twine
+      - name: Install build, lint, typecheck, and test tools
+        run: pip install -e . pytest pytest-asyncio build twine ruff mypy types-PyYAML
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python -c '
+          import os, pathlib, re, tomllib, taintseal
+          tag = os.environ["GITHUB_REF_NAME"]
+          pyproject_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(r"^### \[(\d+\.\d+\.\d+)\]", changelog, flags=re.MULTILINE)
+          assert m is not None, "Missing release heading in CHANGELOG.md"
+          changelog_ver = m.group(1)
+          assert tag == f"v{pyproject_ver}", f"Tag {tag} != v{pyproject_ver} (pyproject.toml)"
+          assert tag == f"v{taintseal.__version__}", f"Tag {tag} != v{taintseal.__version__} (__init__.py)"
+          assert tag == f"v{changelog_ver}", f"Tag {tag} != v{changelog_ver} (CHANGELOG.md)"
+          print(f"TAG_VERSION_OK: {tag}")
+          '
+
+      - name: Run ruff lint
+        run: ruff check src action scripts tests
+
+      - name: Run mypy typecheck
+        run: mypy src/taintseal
 
       - name: Run full pytest suite
         run: pytest -v
@@ -38,17 +61,8 @@ jobs:
       - name: Check package metadata with twine
         run: twine check dist/*
 
-      - name: Smoke-test wheel in clean virtualenv
-        run: |
-          python -m venv /tmp/taintseal-smoke
-          /tmp/taintseal-smoke/bin/pip install dist/*.whl
-          /tmp/taintseal-smoke/bin/taintseal --version
-          /tmp/taintseal-smoke/bin/python -m taintseal --version
-          /tmp/taintseal-smoke/bin/taintseal --help > /dev/null
-          /tmp/taintseal-smoke/bin/taintseal auth --help > /dev/null
-          /tmp/taintseal-smoke/bin/taintseal hook --help > /dev/null
-          /tmp/taintseal-smoke/bin/taintseal scan examples/cross_server_trifecta_demo --json > /dev/null
-          rm -rf /tmp/taintseal-smoke
+      - name: Verify wheel and sdist in clean virtualenvs
+        run: python scripts/verify_package_smoke.py --dist-dir dist --repo-root .
 
       - name: Upload built distributions
         uses: actions/upload-artifact@v7
@@ -72,6 +86,38 @@ jobs:
 
       - name: Publish to PyPI via Trusted Publisher
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify-pypi:
+    needs: [verify-and-build, publish-pypi]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify live PyPI installation
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cd /tmp
+          for attempt in $(seq 1 12); do
+            rm -rf /tmp/taintseal-pypi-smoke
+            python -m venv /tmp/taintseal-pypi-smoke
+            if /tmp/taintseal-pypi-smoke/bin/pip install --no-cache-dir "taintseal==${VER}"; then
+              CLI_VER="$(/tmp/taintseal-pypi-smoke/bin/taintseal --version)"
+              MOD_VER="$(/tmp/taintseal-pypi-smoke/bin/python -m taintseal --version)"
+              test "$CLI_VER" = "taintseal ${VER}"
+              test "$MOD_VER" = "taintseal ${VER}"
+              rm -rf /tmp/taintseal-pypi-smoke
+              echo "PYPI_LIVE_OK: taintseal==${VER}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}/12 failed; waiting 15s for PyPI index propagation..."
+            sleep 15
+          done
+          echo "ERROR: Failed to install taintseal==${VER} from PyPI after 12 attempts." >&2
+          exit 1
 
   github-release:
     needs: verify-and-build

@@ -817,7 +817,8 @@ class MCPRemoteProxy:
                         )
                         return
                     break
-                assert resp is not None and conn is not None
+                if resp is None or conn is None:
+                    raise RuntimeError("Legacy SSE HTTP response unavailable.")
 
                 # Wait for event: endpoint with initial timeout; then switch to blocking read.
                 while not self._stop_event.is_set():
@@ -1022,7 +1023,8 @@ class MCPRemoteProxy:
                         )
                         return
                     break
-                assert resp is not None and conn is not None
+                if resp is None or conn is None:
+                    raise RuntimeError("Streamable HTTP response unavailable.")
 
                 if allow_auto_fallback and status in (405, 404, 400):
                     _safe_call(loop, q.put_nowait, ("fallback", None))
@@ -1196,7 +1198,8 @@ class MCPRemoteProxy:
                     host_stdout,
                 )
                 return
-            assert self._sse_post_url is not None
+            if self._sse_post_url is None:
+                raise RuntimeError("Legacy SSE endpoint URL was not resolved.")
             await self._post_json(self._sse_post_url, msg, host_stdout, allow_auto_fallback=False)
             return
 
@@ -1213,7 +1216,8 @@ class MCPRemoteProxy:
                             host_stdout,
                         )
                         return
-                    assert self._sse_post_url is not None
+                    if self._sse_post_url is None:
+                        raise RuntimeError("Legacy SSE endpoint URL was not resolved.")
                     await self._post_json(self._sse_post_url, msg, host_stdout, allow_auto_fallback=False)
             return
 

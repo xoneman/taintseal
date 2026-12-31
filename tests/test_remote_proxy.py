@@ -622,30 +622,35 @@ async def test_auto_transport_fallback_to_legacy_sse_and_no_fallback_on_401_or_3
         srv.shutdown()
         srv.server_close()
 
-    # Verify auto MUST NOT fall back to GET SSE on 401 or 302.
-    for status in (401, 302):
-        get_hits: list[str] = []
-
+    def _make_no_fallback_handler(
+        resp_status: int,
+        hits: list[str],
+    ) -> type[http.server.BaseHTTPRequestHandler]:
         class NoFallbackHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
             def do_GET(self) -> None:
-                get_hits.append(self.path)
+                hits.append(self.path)
                 self.send_response(200)
                 self.end_headers()
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 self.rfile.read(length)
-                self.send_response(status)
-                if status == 401:
+                self.send_response(resp_status)
+                if resp_status == 401:
                     self.send_header("WWW-Authenticate", 'Bearer realm="saas"')
                 else:
                     self.send_header("Location", "https://evil.example/redirect")
                 self.end_headers()
 
-        s2, url2 = _start_server(NoFallbackHandler)
+        return NoFallbackHandler
+
+    # Verify auto MUST NOT fall back to GET SSE on 401 or 302.
+    for status in (401, 302):
+        get_hits: list[str] = []
+        s2, url2 = _start_server(_make_no_fallback_handler(status, get_hits))
         p2 = MCPRemoteProxy("fetch", f"{url2}/mcp", engine, "ide:claude-code", f"nofb-{status}", transport="auto", timeout=2.0)
         io2 = _PipePair()
         t2 = asyncio.create_task(p2.run(io2.reader, io2))

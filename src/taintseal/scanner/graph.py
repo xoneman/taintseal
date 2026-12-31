@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from taintseal import __version__
 from taintseal.models import StaticPin
@@ -170,7 +170,7 @@ def extract_static_pins(root: Path, profiles: list[DiscoveredProfile]) -> dict[s
             }
             digest = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
             prefix = "py" if tool.server == "python" else "ts"
-            pin_kind = "python_tool" if tool.server == "python" else "ts_tool"
+            pin_kind: Literal["python_tool", "ts_tool"] = "python_tool" if tool.server == "python" else "ts_tool"
             pins[f"{prefix}:{rel}:{tool.name}"] = StaticPin(
                 kind=pin_kind,
                 ref=f"{rel}:{tool.name}",
@@ -207,7 +207,7 @@ def render_mermaid(report: ScanReport) -> str:
         for f in report.findings_for_profile(prof.name):
             if len(f.path_nodes) >= 2:
                 name_to_id = {t.name: f"{safe_prof}_T{j}" for j, t in enumerate(prof.tools)}
-                for a, b in zip(f.path_nodes, f.path_nodes[1:]):
+                for a, b in zip(f.path_nodes, f.path_nodes[1:], strict=False):
                     if a in name_to_id and b in name_to_id:
                         lines.append(f"        {name_to_id[a]} -->|{_esc_mermaid(f.rule_id)}| {name_to_id[b]}")
         lines.append("    end")

@@ -730,7 +730,6 @@ def test_v1_4b_minors_raw_prm_userinfo_field_strictness_dup_callback_and_error_s
 
     # Minor #12 & #14: ANSI/CTL error code sanitization + duplicate callback query parameters rejected
     base_holder: dict[str, str] = {}
-    mode = {"case": "ansi_token"}
 
     class EdgeHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:

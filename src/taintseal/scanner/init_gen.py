@@ -307,7 +307,7 @@ def wrap_mcp_config(
                 if skipped_remote is not None:
                     skipped_remote.append(str(name))
                 continue
-        else:
+        elif isinstance(raw_headers, dict):
             hdrs = {}
             seen_low: set[str] = set()
             for hk, hv in raw_headers.items():

@@ -354,7 +354,7 @@ def _expr_exposes_env(
         return any(
             (k is not None and _expr_exposes_env(k, env_vars, env_returning_helpers))
             or _expr_exposes_env(v, env_vars, env_returning_helpers)
-            for k, v in zip(expr.keys, expr.values)
+            for k, v in zip(expr.keys, expr.values, strict=True)
         )
     if isinstance(expr, ast.BoolOp):
         return any(_expr_exposes_env(v, env_vars, env_returning_helpers) for v in expr.values)
@@ -1062,7 +1062,7 @@ def _common_dir_depth(a: Path, b: Path) -> int:
     ap = a.parts
     bp = b.parts
     n = 0
-    for pa, pb in zip(ap, bp):
+    for pa, pb in zip(ap, bp, strict=False):
         if pa == pb:
             n += 1
         else:
@@ -1497,21 +1497,21 @@ def _parse_python_file(py_file: Path, root_res: Path) -> _ParsedFile:
                         seen_tool_keys.add(item.name)
 
     # Capture nested decorated tool functions (e.g. inside factory functions like register_tools()).
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in seen_tool_keys:
-            if any(_decorator_is_tool(d) for d in node.decorator_list):
+    for walk_node in ast.walk(tree):
+        if isinstance(walk_node, (ast.FunctionDef, ast.AsyncFunctionDef)) and walk_node.name not in seen_tool_keys:
+            if any(_decorator_is_tool(d) for d in walk_node.decorator_list):
                 raw_tools.append(
                     _RawToolDef(
-                        key=node.name,
-                        name=node.name,
-                        line=node.lineno,
-                        signature_text=_format_signature(node),
-                        docstring=ast.get_docstring(node) or "",
+                        key=walk_node.name,
+                        name=walk_node.name,
+                        line=walk_node.lineno,
+                        signature_text=_format_signature(walk_node),
+                        docstring=ast.get_docstring(walk_node) or "",
                         confidence="high",
-                        nodes=[node],
+                        nodes=[walk_node],
                     )
                 )
-                seen_tool_keys.add(node.name)
+                seen_tool_keys.add(walk_node.name)
 
     try:
         rel_stem = py_file.resolve(strict=False).relative_to(root_res).with_suffix("").as_posix()

@@ -12,6 +12,7 @@ from taintseal.audit import AuditLogger, compute_args_digest
 from taintseal.classifiers import classify_tool_call
 from taintseal.models import (
     AuditEntry,
+    CapabilityTag,
     Confidentiality,
     Decision,
     DecisionAction,
@@ -775,7 +776,7 @@ class PolicyEngine:
         pinned_ok = expected is not None and prompt_hash is not None and expected == prompt_hash
         before = self.store.get_state(session_key)
         after = before
-        tags = [] if pinned_ok else ["source:untrusted"]
+        tags: list[CapabilityTag] = [] if pinned_ok else ["source:untrusted"]
         if not pinned_ok:
             after = self.store.update_taint(
                 session_key,

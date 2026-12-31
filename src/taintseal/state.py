@@ -145,7 +145,7 @@ class SessionStateStore:
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
                 if ("locked" in msg or "busy" in msg) and attempt < 11:
-                    time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.01))
+                    time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.01))  # noqa: S311  # non-cryptographic SQLite busy retry jitter
                     continue
                 raise
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -177,7 +177,7 @@ class SessionStateStore:
                     msg = str(exc).lower()
                     if ("locked" in msg or "busy" in msg) and attempt < max_retries - 1:
                         last_err = exc
-                        time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.01))
+                        time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.01))  # noqa: S311  # non-cryptographic SQLite busy retry jitter
                         continue
                     raise
                 except Exception:
@@ -186,7 +186,8 @@ class SessionStateStore:
                     except sqlite3.Error:
                         pass
                     raise
-        assert last_err is not None
+        if last_err is None:
+            raise RuntimeError("SQLite transaction retry loop exited without an error.")
         raise last_err
 
     def close(self) -> None:

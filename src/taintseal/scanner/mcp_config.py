@@ -13,7 +13,6 @@ from typing import Any
 
 from taintseal import __version__
 from taintseal.models import CapabilityTag
-from taintseal.presets import get_builtin_presets
 
 _VERSION_PIN_RE = re.compile(r"(@[0-9]+\.[0-9]+(\.[0-9]+)?|==[0-9]+(\.[0-9]+)*|@[0-9a-f]{7,40})")
 _NESTED_MCP_FILENAMES = {
@@ -224,7 +223,6 @@ def _preset_for_server(server_name: str, cmd_parts: list[str]) -> tuple[str | No
 
 
 def _native_claude_code_tools(source_file: str) -> list[DiscoveredTool]:
-    presets = get_builtin_presets()
     return [
         DiscoveredTool(
             name="Bash",
@@ -700,7 +698,7 @@ def introspect_mcp_server(
     if env:
         merged_env.update(env)
 
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # noqa: S603  # local --introspect on trusted workspace
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -709,7 +707,8 @@ def introspect_mcp_server(
         env=merged_env,
     )
     try:
-        assert proc.stdin is not None and proc.stdout is not None
+        if proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("Introspect MCP subprocess pipes unavailable.")
         messages = [
             {
                 "jsonrpc": "2.0",

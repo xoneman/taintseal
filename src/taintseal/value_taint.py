@@ -43,7 +43,7 @@ _BOILERPLATE_VALUES = frozenset(
         "null",
         "localhost",
         "127.0.0.1",
-        "0.0.0.0",
+        "0.0.0.0",  # noqa: S104  # boilerplate filter literal, not a socket bind
         "undefined",
         "nan",
         "yes",
@@ -98,7 +98,7 @@ _TOKEN_PUNCT_RE = re.compile(r"[^\s'\"&=?/:;,{}[\]()<>]{10,}")
 _TOKEN_ALNUM_RE = re.compile(r"[A-Za-z0-9+/=_-]{10,}")
 _NON_WS_SPAN_RE = re.compile(r"\S{12,}")
 _EDGE_PUNCT = ".,;:!?()[]{}<>\"'"
-_TOKEN_WRAP_PUNCT = "\"'()[]{}<>,;"
+_TOKEN_WRAP_PUNCT = "\"'()[]{}<>,;"  # noqa: S105  # punctuation delimiter constant, not a secret
 
 
 @dataclass(frozen=True)
@@ -794,29 +794,34 @@ def match_value_fingerprints(
         for transform, view_text in _build_views(text, config.max_arg_scan_bytes):
             all_views.append((arg_path, transform, view_text))
 
+    def _probe_token(
+        token: str,
+        t_label: str,
+        probed: set[str],
+        arg_path: str,
+    ) -> ValueTaintMatch | None:
+        if not token or token in probed:
+            return None
+        probed.add(token)
+        hit = _lookup_match(token, fp_set, arg_path, t_label)
+        if hit is not None:
+            return hit
+        if token.endswith("="):
+            unpadded = token.rstrip("=")
+            if unpadded and unpadded not in probed:
+                probed.add(unpadded)
+                hit = _lookup_match(unpadded, fp_set, arg_path, t_label)
+                if hit is not None:
+                    return hit
+        return None
+
     # Phase 1: Exact stripped-string and token probes (including reversed tokens >= 12 chars).
     for arg_path, transform, view_text in all_views:
         probed: set[str] = set()
 
-        def _probe_token(token: str, t_label: str) -> ValueTaintMatch | None:
-            if not token or token in probed:
-                return None
-            probed.add(token)
-            hit = _lookup_match(token, fp_set, arg_path, t_label)
-            if hit is not None:
-                return hit
-            if token.endswith("="):
-                unpadded = token.rstrip("=")
-                if unpadded and unpadded not in probed:
-                    probed.add(unpadded)
-                    hit = _lookup_match(unpadded, fp_set, arg_path, t_label)
-                    if hit is not None:
-                        return hit
-            return None
-
         stripped = view_text.strip()
         if stripped:
-            hit = _probe_token(stripped, transform)
+            hit = _probe_token(stripped, transform, probed, arg_path)
             if hit is not None:
                 return hit
 
@@ -824,24 +829,24 @@ def match_value_fingerprints(
             for tok in (raw_ws, raw_ws.strip(_TOKEN_WRAP_PUNCT)):
                 if len(tok) < 10:
                     continue
-                hit = _probe_token(tok, transform)
+                hit = _probe_token(tok, transform, probed, arg_path)
                 if hit is not None:
                     return hit
                 if len(tok) >= 12:
                     rev_label = "reversed" if transform == "raw" else f"{transform}+reversed"
-                    hit = _probe_token(tok[::-1], rev_label)
+                    hit = _probe_token(tok[::-1], rev_label, probed, arg_path)
                     if hit is not None:
                         return hit
 
         for regex in (_TOKEN_PUNCT_RE, _TOKEN_ALNUM_RE):
             for match in regex.finditer(view_text):
                 tok = match.group(0)
-                hit = _probe_token(tok, transform)
+                hit = _probe_token(tok, transform, probed, arg_path)
                 if hit is not None:
                     return hit
                 if len(tok) >= 12:
                     rev_label = "reversed" if transform == "raw" else f"{transform}+reversed"
-                    hit = _probe_token(tok[::-1], rev_label)
+                    hit = _probe_token(tok[::-1], rev_label, probed, arg_path)
                     if hit is not None:
                         return hit
 

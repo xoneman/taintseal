@@ -240,6 +240,27 @@ def test_release_readiness_ci_license_metadata_and_no_personal_paths() -> None:
         if rel_part:
             assert (root / rel_part).exists(), f"Broken relative link '{raw_target}' in README.md"
 
+    # 12. Action ref in README.md and supported version in SECURITY.md stay aligned with current release
+    ver = str(proj["version"])
+    major_minor = ".".join(ver.split(".")[:2])
+    expected_action_ref = f"xoneman/taintseal/action@v{ver}"
+    assert readme_text.count(expected_action_ref) >= 2, (
+        f"Expected '{expected_action_ref}' in both EN and ZH sections of README.md"
+    )
+    assert "xoneman/taintseal/action@v0.1." not in readme_text, (
+        "Stale @v0.1.x action reference found in README.md"
+    )
+    security_text = (root / "SECURITY.md").read_text(encoding="utf-8")
+    assert security_text.count(f"`{major_minor}.x`") >= 2, (
+        f"Expected supported version '`{major_minor}.x`' in both EN and ZH sections of SECURITY.md"
+    )
+
+    # 13. CI & Release workflows include hardened pre-release and post-release gates
+    for marker in ("package-smoke", "lint-and-typecheck", "macos-latest", '"3.13"', "scripts/verify_package_smoke.py"):
+        assert marker in ci_text, f"Missing '{marker}' in .github/workflows/ci.yml"
+    for marker in ("scripts/verify_package_smoke.py", "verify-pypi", "GITHUB_REF_NAME"):
+        assert marker in rel_text, f"Missing '{marker}' in .github/workflows/release.yml"
+
 
 def test_pr_comment_detects_ts_tool_new_finding_and_pin_drift(tmp_path: Path) -> None:
     import json
@@ -440,20 +461,9 @@ def test_docs_presets_token_prefix_and_status_shas_single_source_of_truth() -> N
             f"Legacy token prefix '{legacy_tok_prefix}' found in {path.relative_to(root)}"
         )
 
-    if (root / ".git").exists():
-        status_text = (root / "docs" / "STATUS.md").read_text(encoding="utf-8")
-        shas = sorted(set(re.findall(r"`([0-9a-f]{7})`", status_text)))
-        dangling = []
-        for sha in shas:
-            proc = subprocess.run(
-                ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
-                cwd=root,
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                dangling.append(sha)
-        assert dangling == [], f"Dangling commit SHAs in docs/STATUS.md: {dangling}"
+    status_text = (root / "docs" / "STATUS.md").read_text(encoding="utf-8")
+    shas = sorted(set(re.findall(r"`([0-9a-f]{7})`", status_text)))
+    assert shas == [], f"Local 7-hex commit SHAs in docs/STATUS.md break shallow CI checkouts: {shas}"
 
 
 def _assert_stdlib_and_tls_safety(module_path: Path) -> None:
@@ -462,7 +472,7 @@ def _assert_stdlib_and_tls_safety(module_path: Path) -> None:
     tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
     stdlib = sys.stdlib_module_names
 
-    forbidden_imports = {"subprocess", "importlib"}
+    forbidden_imports = {"subprocess", "importlib", "pickle"}
     forbidden_dotted: list[str] = []
     forbidden_calls: list[str] = []
     forbidden_tls: list[str] = []
@@ -486,6 +496,9 @@ def _assert_stdlib_and_tls_safety(module_path: Path) -> None:
                 forbidden_dotted.append(mod)
             if node.level == 0 and top and top not in stdlib and top != "taintseal":
                 forbidden_dotted.append(f"non-stdlib:{mod}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
+                forbidden_calls.append(node.func.id)
         elif isinstance(node, ast.Attribute):
             if node.attr in {"CERT_NONE", "_create_unverified_context"}:
                 forbidden_tls.append(node.attr)
@@ -539,5 +552,44 @@ def test_remote_proxy_stdlib_and_tls_safety_invariants() -> None:
 def test_oauth_module_stdlib_and_tls_safety_invariants() -> None:
     root = Path(__file__).resolve().parent.parent
     _assert_stdlib_and_tls_safety(root / "src" / "taintseal" / "oauth.py")
+
+
+def test_hooks_parsers_value_taint_security_invariants() -> None:
+    root = Path(__file__).resolve().parent.parent
+    for rel in (
+        "src/taintseal/hooks/_common.py",
+        "src/taintseal/hooks/claude_code.py",
+        "src/taintseal/hooks/cursor.py",
+        "src/taintseal/hooks/codex.py",
+        "src/taintseal/parsers.py",
+        "src/taintseal/value_taint.py",
+    ):
+        _assert_stdlib_and_tls_safety(root / rel)
+
+
+def test_all_cli_commands_documented_in_readme() -> None:
+    from taintseal.cli import app
+
+    root = Path(__file__).resolve().parent.parent
+    readme_text = (root / "README.md").read_text(encoding="utf-8")
+    assert "## English" in readme_text and "## 中文" in readme_text
+    en_part, zh_part = readme_text.split("## 中文", 1)
+
+    expected_cmds: list[str] = []
+    for cmd in app.registered_commands:
+        if cmd.name:
+            expected_cmds.append(f"taintseal {cmd.name}")
+    for grp in app.registered_groups:
+        if not grp.name or grp.typer_instance is None:
+            continue
+        for sub in grp.typer_instance.registered_commands:
+            if sub.name:
+                expected_cmds.append(f"taintseal {grp.name} {sub.name}")
+
+    assert expected_cmds, "No CLI commands discovered from taintseal.cli.app"
+    missing_en = [c for c in expected_cmds if c not in en_part]
+    missing_zh = [c for c in expected_cmds if c not in zh_part]
+    assert missing_en == [], f"CLI commands missing from README.md English section: {missing_en}"
+    assert missing_zh == [], f"CLI commands missing from README.md Chinese section: {missing_zh}"
 
 

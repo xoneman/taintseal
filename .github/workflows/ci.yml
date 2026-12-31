@@ -9,12 +9,39 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  lint-and-typecheck:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install TaintSeal, ruff, and mypy
+        run: pip install -e . ruff mypy types-PyYAML
+
+      - name: Run ruff lint
+        run: ruff check src action scripts tests
+
+      - name: Run mypy typecheck
+        run: mypy src/taintseal
+
+  test:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+    runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v7
@@ -30,11 +57,36 @@ jobs:
       - name: Run full pytest suite
         run: pytest -v
 
+      - name: Run dual-mode python -m pytest smoke
+        run: python -m pytest -q tests/test_cli_wrap_init.py tests/test_github_action.py
+
       - name: Run offline cross-server demo
         run: python examples/cross_server_trifecta_demo/run_demo.py --json > /dev/null
 
       - name: Run pure-static self-scan
         run: taintseal scan . --json > /dev/null
+
+  package-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install build and twine
+        run: pip install build twine
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Check package metadata with twine
+        run: twine check dist/*
+
+      - name: Verify wheel and sdist in clean virtualenvs
+        run: python scripts/verify_package_smoke.py --dist-dir dist --repo-root .
 
   action-smoke:
     runs-on: ubuntu-latest

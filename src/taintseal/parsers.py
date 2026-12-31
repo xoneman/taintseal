@@ -730,16 +730,16 @@ def _inspect_inline_interpreter(
             if len(arg) > 2 and arg[:2] in ("-M", "-m", "-I"):
                 i += 1
                 continue
-            code: str | None = None
+            perl_code: str | None = None
             if arg in ("-e", "-E"):
-                code = args[i + 1] if i + 1 < len(args) else ""
+                perl_code = args[i + 1] if i + 1 < len(args) else ""
             elif not arg.startswith("--") and len(arg) > 2:
                 pos = next((idx for idx, ch in enumerate(arg[1:], 1) if ch in ("e", "E")), None)
                 if pos is not None:
-                    code = arg[pos + 1 :] if pos + 1 < len(arg) else (args[i + 1] if i + 1 < len(args) else "")
-            if code is not None:
+                    perl_code = arg[pos + 1 :] if pos + 1 < len(arg) else (args[i + 1] if i + 1 < len(args) else "")
+            if perl_code is not None:
                 tags.add("sink:privileged_write")
-                low = code.lower()
+                low = perl_code.lower()
                 if any(k in low for k in _PERL_EGRESS_KEYWORDS):
                     tags.add("sink:external_egress")
                 if ".env" in low or ".ssh" in low:
